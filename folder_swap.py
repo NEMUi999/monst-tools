@@ -33,7 +33,7 @@ from urllib.parse import parse_qs, urlsplit
 # exeは「ランチャー」版(.pyを読み込んで動くもの)のときだけ、.pyを自分で置き換えられる。
 UPDATE_BASE = "https://raw.githubusercontent.com/NEMUi999/monst-tools/main/"
 UPDATE_NAME = "folder_swap"
-FS_VERSION = "7.1"
+FS_VERSION = "7.2"
 
 
 def _vkey(v):
@@ -100,6 +100,16 @@ def upd_restart():
     flags = (0x00000008 | 0x00000200) if os.name == "nt" else 0       # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
     subprocess.Popen(cmd, env=env, creationflags=flags, close_fds=True)
 
+
+def app_icon_path(name):
+    """アイコン(.ico)の場所を探す(exeに同梱 → exeのフォルダ → .pyのフォルダ)"""
+    dirs = [getattr(sys, "_MEIPASS", ""), os.path.dirname(os.path.abspath(sys.executable)),
+            os.path.dirname(os.path.abspath(globals().get("__file__") or "."))]
+    for d in dirs:
+        p = os.path.join(d, name + ".ico") if d else ""
+        if p and os.path.isfile(p):
+            return p
+    return ""
 
 CONFIG_PATH = Path.home() / ".folder_swap_config.json"
 SLOT_COUNT = 3
@@ -2000,7 +2010,19 @@ def main():
         cfg["settings"]["remote_token"] = f"{secrets.randbelow(10 ** 6):06d}"
         save_config(cfg)
 
+    if sys.platform == "win32":     # タスバーに自分のアイコンを出す(Pythonとして扱われないように)
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("monst.folder_swap")
+        except Exception:
+            pass
     root = tk.Tk()
+    try:
+        _ico = app_icon_path("folder_swap")
+        if _ico:
+            root.iconbitmap(default=_ico)
+    except Exception:
+        pass
     root.title("データ入れ替え")
     root.configure(bg=BG)
     SC = max(1.0, root.winfo_fpixels("1i") / 96.0)
