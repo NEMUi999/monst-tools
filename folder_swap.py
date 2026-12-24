@@ -33,7 +33,7 @@ from urllib.parse import parse_qs, urlsplit
 # exeは「ランチャー」版(.pyを読み込んで動くもの)のときだけ、.pyを自分で置き換えられる。
 UPDATE_BASE = "https://raw.githubusercontent.com/NEMUi999/monst-tools/main/"
 UPDATE_NAME = "folder_swap"
-FS_VERSION = "7.3"
+FS_VERSION = "7.4"
 
 
 def _vkey(v):
@@ -1799,8 +1799,7 @@ h2{font-size:14px;color:#555;margin:16px 0 6px}
 </style></head><body>
 <h1>データ入れ替え</h1>
 <div id="msg"></div>
-<div class="bar"><span>画面（PCのLDPlayer）</span>
-  <label><input type="checkbox" id="auto" onchange="toggleAuto(this.checked)"> 1秒ごとに更新</label></div>
+<div class="bar"><span>画面（PCのLDPlayer）</span><span class="sub">1秒ごとに更新</span></div>
 <div class="shots" id="shots"></div>
 <div class="bar"><span>上書きするLDPlayer</span></div>
 <div class="slots" id="slots"></div>
@@ -1847,7 +1846,7 @@ async function refresh() {
   }
 }
 // 画面の更新：前の画像を受け取ってから次を取りに行く（1秒より早くは取らない。溜まらない）
-let autoOn = false, gen = 0;
+let autoOn = true, gen = 0;
 function shotOne(i, g) {
   const img = document.getElementById("shot" + i);
   const t0 = Date.now();
@@ -1857,13 +1856,15 @@ function shotOne(i, g) {
   };
   img.src = "/api/shot?k=" + encodeURIComponent(K) + "&i=" + i + "&t=" + Date.now();
 }
-function shots() { for (let i = 0; i < 3; i++) shotOne(i, gen); }
-function toggleAuto(on) { autoOn = on; gen++; if (on) shots(); }
+function shots() { gen++; for (let i = 0; i < 3; i++) shotOne(i, gen); }
+// 画面を見ていないとき(別のアプリ・画面オフ)は止めて、戻ったらまた1秒ごとに更新する
+document.addEventListener("visibilitychange", () => { autoOn = !document.hidden; gen++; if (autoOn) shots(); });
 document.getElementById("shots").innerHTML = [0, 1, 2].map(i =>
   `<div><div class="sub">${i + 1}台目</div>
    <img id="shot${i}" alt="×" onclick="shots()"></div>`).join("");
 refresh();
 setInterval(refresh, 3000);
+shots();
 </script></body></html>
 """
 

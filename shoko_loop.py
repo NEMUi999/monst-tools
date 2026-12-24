@@ -71,7 +71,7 @@ GW_URL = "https://xn--eckwa2aa3a9c8j8bve9d.gamewith.jp/article/show/36025"  # Ga
 
 WEB_PORT = 8767                                          # スマホ操作/画面用のポート(固定)
 DEFAULT_ADB = r"C:\LDPlayer\LDPlayer9\adb.exe"
-APP_VERSION = "5.6"
+APP_VERSION = "5.7"
 
 REF_W, REF_H = 432, 768  # 画像認識・座標の基準解像度(スクショと同じ)
 
@@ -1376,7 +1376,8 @@ class RoundBox(tk.Canvas if NATIVE_MINI_OK else object):
 
 class NativeMini:
 
-    def __init__(self, ctrl, on_back):
+    def __init__(self, ctrl, on_back, host=None):
+        self.host = host                # 通常画面(tkinter)があるときは、その中の別窓として出す
         self.ctrl = ctrl
         self.on_back = on_back          # 「元に戻す」で呼ぶ(通常のブラウザ画面を開く)
         self.closing = False
@@ -1388,8 +1389,26 @@ class NativeMini:
         self.pop = None
 
     def start(self):
+        if self.host is not None:
+            self.alive = True
+            self.host.after(0, self._run_host)
+            return
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
+
+    def _run_host(self):
+        try:
+            self.root = tk.Toplevel(self.host)
+            self._build()
+            self.root.after(400, self._tick)
+        except Exception as e:
+            self.alive = False
+            self.ctrl.mini_active = False
+            self.ctrl.log("全体", "ミニ表示を開けませんでした(%s)" % e)
+            try:
+                self.on_back()
+            except Exception:
+                pass
 
     def close(self):
         self.closing = True
@@ -1420,13 +1439,14 @@ class NativeMini:
             return
         self.alive = False
 
-    def _release(self):
+    def _release(self, clear=True):
         """Tkの部品は、作ったスレッド(このスレッド)の中で片付ける。別のスレッドで片付くと、Tkが異常終了する"""
         import gc
         for k in list(vars(self)):
             if k not in ("ctrl", "on_back", "closing", "alive", "thread", "msg", "W", "scale", "S", "F"):
                 setattr(self, k, None)
-        _IMG.clear()
+        if clear:
+            _IMG.clear()
         gc.collect()
 
     def _build(self):
@@ -1652,7 +1672,10 @@ class NativeMini:
     def _back(self):
         self._save_pos()
         self.closing = True
-        threading.Thread(target=self.on_back, daemon=True).start()
+        if self.host is not None:
+            self.on_back()
+        else:
+            threading.Thread(target=self.on_back, daemon=True).start()
 
     def _role(self, i, role):
         r = self.ctrl.set_role(i, role)
@@ -1878,6 +1901,9 @@ class NativeMini:
                 self.root.destroy()
             except Exception:
                 pass
+            if self.host is not None:
+                self.alive = False
+                self._release(clear=False)
             return
         try:
             self._refresh()
@@ -2022,6 +2048,967 @@ def upd_restart():
     cmd = [sys.executable] + (sys.argv[1:] if getattr(sys, "frozen", False) else sys.argv)
     flags = (0x00000008 | 0x00000200) if os.name == "nt" else 0       # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
     subprocess.Popen(cmd, env=env, creationflags=flags, close_fds=True)
+
+
+# ---------------------------------------------------------------- PC用の通常画面(tkinter)
+# スマホ用のWeb画面(ui.html)とは別物。PCではこの画面を使う(Edgeは使わない)。
+# 操作はControllerのメソッドを直接呼ぶ。時間がかかるものは別スレッドで実行して、結果だけ画面に戻す。
+try:
+    import tkinter.font as tkfont
+except Exception:
+    tkfont = None
+
+GBG = "#f1f1f1"          # 窓の背景
+GCARD = "#ffffff"        # カード
+GLINE = "#d4d4d4"        # 枠線
+ATTR_COL = {"火": "#E5484D", "水": "#2F80ED", "木": "#12A150", "光": "#D99A00", "闇": "#7C3AED"}
+ATTRS = ["火", "水", "木", "光", "闇"]
+CIRC = ["①", "②", "③"]
+BTN = {   # 種類: (色, ホバー, 文字, 枠)
+    "gray": ("#ffffff", "#f0f0f0", "#333333", "#cfcfcf"),
+    "dark": ("#111111", "#333333", "#ffffff", ""),
+    "soft": ("#e6e6e6", "#d8d8d8", "#222222", ""),
+    "stop": ("#4a4a4a", "#333333", "#ffffff", ""),
+    "off": ("#ececec", "#ececec", "#9a9a9a", ""),
+}
+
+
+def app_icon_path(name):
+    """アイコン(.ico)の場所を探す(exeに同梱 → exeのフォルダ → .pyのフォルダ)"""
+    dirs = [getattr(sys, "_MEIPASS", ""), os.path.dirname(os.path.abspath(sys.executable)),
+            os.path.dirname(os.path.abspath(globals().get("__file__") or "."))]
+    for d in dirs:
+        p = os.path.join(d, name + ".ico") if d else ""
+        if p and os.path.isfile(p):
+            return p
+    return ""
+
+
+class Flow(tk.Frame if NATIVE_MINI_OK else object):
+    """部品を左から並べて、入りきらなければ次の行に折り返す"""
+
+    def __init__(self, parent, bg, gap=6):
+        super().__init__(parent, bg=bg)
+        self.gap = gap
+        self.items = []
+        self.bind("<Configure>", lambda e: self.layout(e.width))
+
+    def set_items(self, widgets):
+        for w in self.items:
+            w.destroy()
+        self.items = list(widgets)
+        self.layout(self.winfo_width())
+
+    def layout(self, width):
+        if width < 20:
+            return
+        x = y = rowh = 0
+        for w in self.items:
+            w.update_idletasks()
+            ww, wh = w.winfo_reqwidth(), w.winfo_reqheight()
+            if x and x + ww > width:
+                x, y, rowh = 0, y + rowh + self.gap, 0
+            w.place(x=x, y=y)
+            x += ww + self.gap
+            rowh = max(rowh, wh)
+        h = y + rowh
+        if int(self.cget("height") or 0) != h:
+            self.configure(height=h)
+
+
+class MainGui:
+    def __init__(self, ctrl):
+        self.ctrl = ctrl
+        self.q = queue.Queue()
+        self.S = lambda v: v
+        self.s = None
+        self.tab = "main"
+        self.f_attr = ""
+        self.f_diff = ""
+        self.pop = None
+        self.sugg = []
+        self.sel = -1
+        self.toast_until = 0
+        self.qrev = -1
+        self.sig = {}
+        self.upd_busy = False
+        self.mini_on = False
+
+    # ------------------------------------------------------------ 部品
+    def font(self, size, bold=False):
+        return (MINI_FONT, size, "bold") if bold else (MINI_FONT, size)
+
+    def btn(self, parent, text, cmd, kind="gray", w=None, h=30, size=10, bold=True):
+        S = self.S
+        col, hov, fg, bd = BTN[kind]
+        f = self.font(size, bold)
+        if w is None:
+            w = tkfont.Font(font=f).measure(text) + S(30)
+        return MiniBtn(parent, text, cmd, w, S(h), col, hov, fg, f, bg=parent["bg"], border=bd)
+
+    def card(self, parent, **pk):
+        fr = tk.Frame(parent, bg=GCARD, highlightbackground=GLINE, highlightthickness=1)
+        fr.pack(**pk)
+        return fr
+
+    def bg(self, fn, *a, cb=None):
+        """時間のかかる処理は別スレッドで実行して、結果を画面スレッドに戻す"""
+        def run():
+            try:
+                r = fn(*a)
+            except Exception as e:
+                r = {"ok": False, "msg": "エラー: %s" % e}
+            self.q.put((cb, r))
+        threading.Thread(target=run, daemon=True).start()
+
+    def say(self, text, sec=3.0):
+        self.toast.configure(text=text)
+        self.toast_until = time.time() + sec
+
+    def act(self, fn, *a):
+        """操作を実行して、返ってきたメッセージを出す"""
+        def done(r):
+            if isinstance(r, dict) and r.get("msg"):
+                self.say(r["msg"])
+            self.refresh()
+        self.bg(fn, *a, cb=done)
+
+    # ------------------------------------------------------------ 窓
+    def run(self):
+        try:
+            import ctypes
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("monst.shoko_loop")
+        except Exception:
+            pass
+        _IMG.clear()
+        self.root = r = tk.Tk()
+        r.title("書庫周回")
+        r.configure(bg=GBG)
+        try:
+            ico = app_icon_path("shoko_loop")
+            if ico:
+                r.iconbitmap(default=ico)
+        except Exception:
+            pass
+        try:
+            sc = max(1.0, float(r.winfo_fpixels("1i")) / 96.0)
+        except Exception:
+            sc = 1.0
+        self.S = lambda v: int(round(v * sc))
+        S = self.S
+        r.geometry("%dx%d" % (min(S(1120), r.winfo_screenwidth() - S(40)), min(S(800), r.winfo_screenheight() - S(80))))
+        r.minsize(S(860), S(600))
+        r.protocol("WM_DELETE_WINDOW", self.quit)
+        self.build()
+        self.ctrl.gui = self
+        r.after(100, self.pump)
+        r.after(200, self.tick)
+        if self.ctrl.cfg.get("last_view") == "mini":
+            r.after(150, self.to_mini)
+        r.mainloop()
+
+    def quit(self):
+        self.ctrl.quit_ev.set()
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+
+    def pump(self):
+        try:
+            while True:
+                cb, r = self.q.get_nowait()
+                if cb:
+                    try:
+                        cb(r)
+                    except Exception:
+                        pass
+        except queue.Empty:
+            pass
+        if self.ctrl.quit_ev.is_set():
+            try:
+                self.root.destroy()
+            except Exception:
+                pass
+            return
+        self.root.after(80, self.pump)
+
+    def tick(self):
+        try:
+            self.refresh()
+            if self.toast_until and time.time() > self.toast_until:
+                self.toast.configure(text="")
+                self.toast_until = 0
+        except Exception:
+            pass
+        self.root.after(600, self.tick)
+
+    # ミニ表示 ⇄ 通常表示
+    def to_mini(self):
+        c = self.ctrl
+        c.cfg["last_view"] = "mini"
+        save_config(c.cfg)
+        if c.show_native_mini():
+            self.mini_on = True
+            self.root.withdraw()
+        else:
+            self.say("ミニ表示を開けませんでした")
+
+    def restore(self):
+        self.mini_on = False
+        try:
+            self.root.deiconify()
+            self.root.lift()
+            self.root.focus_force()
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------ 画面の組み立て
+    def build(self):
+        S, r = self.S, self.root
+        head = tk.Frame(r, bg=GBG)
+        head.pack(fill="x", padx=S(20), pady=(S(14), 0))
+        tl = tk.Frame(head, bg=GBG)
+        tl.pack(side="left")
+        tk.Label(tl, text="書庫周回", bg=GBG, fg="#111", font=self.font(18, True)).pack(anchor="w")
+        tk.Label(tl, text="追憶の書庫 マルチ周回", bg=GBG, fg="#777", font=self.font(9)).pack(anchor="w")
+        chips = tk.Frame(head, bg=GBG)
+        chips.pack(side="right")
+        self.b_set = self.btn(chips, "設定", self.open_settings, "gray", h=30)
+        self.b_set.pack(side="right", padx=(S(6), 0))
+        self.b_phone = self.btn(chips, "スマホ", self.open_phone, "gray", h=30)
+        self.b_phone.pack(side="right", padx=(S(6), 0))
+        self.b_mini = self.btn(chips, "ミニ表示", self.to_mini, "gray", h=30)
+        self.b_mini.pack(side="right", padx=(S(6), 0))
+        self.b_upd = self.btn(chips, "v" + APP_VERSION, self.upd_click, "gray", w=S(130), h=30)
+        self.b_upd.pack(side="right", padx=(S(6), 0))
+
+        tabs = tk.Frame(r, bg=GBG)
+        tabs.pack(fill="x", padx=S(20), pady=(S(12), S(8)))
+        self.tabbtn = {}
+        for k, t in (("main", "周回"), ("other", "その他")):
+            b = self.btn(tabs, t, (lambda kk=k: self.set_tab(kk)), "gray", w=S(96), h=32)
+            b.pack(side="left", padx=(0, S(6)))
+            self.tabbtn[k] = b
+
+        # 下の操作バー(全台開始など)
+        bar = tk.Frame(r, bg=GCARD, highlightbackground=GLINE, highlightthickness=1)
+        bar.pack(side="bottom", fill="x")
+        bi = tk.Frame(bar, bg=GCARD)
+        bi.pack(fill="x", padx=S(20), pady=S(10))
+        self.b_all = self.btn(bi, "全台開始", self.toggle_all, "dark", w=S(260), h=46, size=13)
+        self.b_all.pack(side="left")
+        self.toast = tk.Label(bi, text="", bg=GCARD, fg="#111", font=self.font(10, True), anchor="w")
+        self.toast.pack(side="left", padx=S(16), fill="x", expand=True)
+        self.note = tk.Label(bi, text="", bg=GCARD, fg="#888", font=self.font(9))
+        self.note.pack(side="right")
+
+        self.body = tk.Frame(r, bg=GBG)
+        self.body.pack(fill="both", expand=True, padx=S(20))
+        self.build_main()
+        self.build_other()
+        self.set_tab("main")
+
+    def set_tab(self, t):
+        self.tab = t
+        for k, b in self.tabbtn.items():
+            on = (k == t)
+            b.update_btn(color="#111111" if on else "#ffffff", hover="#333333" if on else "#f0f0f0",
+                         fg="#ffffff" if on else "#333333")
+        if t == "main":
+            self.f_other.pack_forget()
+            self.f_main.pack(fill="both", expand=True)
+            self.b_all.pack(side="left")
+        else:
+            self.f_main.pack_forget()
+            self.f_other.pack(fill="both", expand=True)
+        self.refresh()
+
+    # ---- 周回タブ
+    def build_main(self):
+        S = self.S
+        self.f_main = tk.Frame(self.body, bg=GBG)
+        left = tk.Frame(self.f_main, bg=GBG)
+        left.pack(side="left", fill="both", expand=True)
+        right = tk.Frame(self.f_main, bg=GBG)
+        right.pack(side="left", fill="both", padx=(S(14), 0))
+
+        # クエスト選択
+        qc = self.card(left, fill="x")
+        qi = tk.Frame(qc, bg=GCARD)
+        qi.pack(fill="x", padx=S(14), pady=S(12))
+        top = tk.Frame(qi, bg=GCARD)
+        top.pack(fill="x")
+        tk.Label(top, text="クエスト選択", bg=GCARD, fg="#111", font=self.font(11, True)).pack(side="left")
+        self.qinfo = tk.Label(top, text="", bg=GCARD, fg="#888", font=self.font(9))
+        self.qinfo.pack(side="left", padx=S(10))
+        self.btn(top, "一覧を更新", self.update_quests, "gray", h=26, size=9).pack(side="right")
+        self.attr_flow = Flow(qi, GCARD)
+        self.attr_flow.pack(fill="x", pady=(S(8), 0))
+        self.diff_flow = Flow(qi, GCARD)
+        self.diff_flow.pack(fill="x", pady=(S(6), 0))
+        self.ph = "モンスター名を入力して絞り込み"
+        self.entry = tk.Entry(qi, font=self.font(11), relief="flat", bg="#f4f4f4", fg="#999", insertbackground="#111",
+                              highlightthickness=1, highlightbackground="#dcdcdc", highlightcolor="#111")
+        self.entry.pack(fill="x", pady=(S(8), 0), ipady=S(6))
+        self.entry.insert(0, self.ph)
+        self.entry.bind("<FocusIn>", self.e_in)
+        self.entry.bind("<FocusOut>", lambda e: self.root.after(180, self.e_out))
+        self.entry.bind("<KeyRelease>", self.e_key)
+        self.entry.bind("<Down>", lambda e: self.move_sel(1))
+        self.entry.bind("<Up>", lambda e: self.move_sel(-1))
+        self.entry.bind("<Return>", lambda e: self.e_enter())
+        self.entry.bind("<Escape>", lambda e: (self.close_pop(), self.body.focus_set()))
+        self.picked = tk.Frame(qi, bg=GCARD)
+        self.picked.pack(fill="x", pady=(S(8), 0))
+        self.hist = Flow(qi, GCARD)
+        self.hist.pack(fill="x", pady=(S(6), 0))
+
+        # その他設定
+        mc = self.card(left, fill="x", pady=(S(10), 0))
+        mi = tk.Frame(mc, bg=GCARD)
+        mi.pack(fill="x", padx=S(14), pady=S(10))
+        tk.Label(mi, text="その他設定", bg=GCARD, fg="#111", font=self.font(11, True)).pack(anchor="w")
+        row = tk.Frame(mi, bg=GCARD)
+        row.pack(fill="x", pady=(S(8), 0))
+        self.b_item = self.btn(row, "宝箱アイテム OFF", self.toggle_item, "off", w=S(150), h=30, size=9)
+        self.b_item.pack(side="left", padx=(0, S(6)))
+        self.b_au = self.btn(row, "自動更新 ON", self.toggle_au, "off", w=S(120), h=30, size=9)
+        self.b_au.pack(side="left", padx=(0, S(6)))
+        self.b_kz = self.btn(row, "絆メーター確認 OFF", self.toggle_kz, "off", w=S(170), h=30, size=9)
+        self.b_kz.pack(side="left", padx=(0, S(10)))
+        rot = tk.Frame(row, bg=GCARD)
+        rot.pack(side="left")
+        tk.Label(rot, text="ホスト交代", bg=GCARD, fg="#555", font=self.font(9, True)).pack(side="left", padx=(0, S(6)))
+        self.btn(rot, "−", lambda: self.rot(-1), "gray", w=S(30), h=28, size=11).pack(side="left")
+        self.rot_n = tk.Label(rot, text="0", bg=GCARD, fg="#111", font=self.font(11, True), width=3)
+        self.rot_n.pack(side="left")
+        self.btn(rot, "＋", lambda: self.rot(1), "gray", w=S(30), h=28, size=11).pack(side="left")
+        self.rot_u = tk.Label(rot, text="交代なし", bg=GCARD, fg="#777", font=self.font(9))
+        self.rot_u.pack(side="left", padx=(S(6), 0))
+
+        # 各台
+        tk.Frame(left, bg=GBG, height=S(10)).pack()
+        self.rows = []
+        for i in range(3):
+            self.rows.append(self.inst_row(left, i, other=False))
+
+        # ログ
+        lc = self.card(right, fill="both", expand=True)
+        lh = tk.Frame(lc, bg=GCARD)
+        lh.pack(fill="x", padx=S(14), pady=(S(12), S(4)))
+        tk.Label(lh, text="ログ", bg=GCARD, fg="#111", font=self.font(11, True)).pack(side="left")
+        wrap = tk.Frame(lc, bg=GCARD)
+        wrap.pack(fill="both", expand=True, padx=S(8), pady=(0, S(8)))
+        sb = tk.Scrollbar(wrap)
+        sb.pack(side="right", fill="y")
+        self.log = tk.Text(wrap, width=44, bg="#fafafa", fg="#222", relief="flat", wrap="word", state="disabled",
+                           font=("Consolas", 9), yscrollcommand=sb.set, highlightthickness=0, padx=6, pady=4)
+        self.log.pack(side="left", fill="both", expand=True)
+        sb.config(command=self.log.yview)
+
+    def inst_row(self, parent, i, other):
+        S = self.S
+        c = self.card(parent, fill="x", pady=(0, S(8)))
+        f = tk.Frame(c, bg=GCARD)
+        f.pack(fill="x", padx=S(12), pady=S(9))
+        badge = MiniBtn(f, str(i + 1), None, S(32), S(32), MC["inst"][i], MC["inst"][i], "#ffffff",
+                        self.font(12, True), bg=GCARD, radius=S(16))
+        badge.pack(side="left")
+        d = {"card": c, "badge": badge}
+        cmd = (lambda: self.qo_row(i)) if other else (lambda: self.run_row(i))
+        d["run"] = self.btn(f, "開始", cmd, "dark", w=S(90), h=34, size=11)
+        d["run"].pack(side="right")
+        if not other:
+            seg = tk.Frame(f, bg=GCARD)
+            seg.pack(side="left", padx=(S(12), 0))
+            d["seg"] = {}
+            for role in (ROLE_HOST, ROLE_GUEST, "停止"):
+                b = self.btn(seg, role, (lambda rr=role: self.set_role(i, rr)), "gray", w=S(68), h=28, size=9)
+                b.pack(side="left", padx=(0, S(4)))
+                d["seg"][role] = b
+        mid = tk.Frame(f, bg=GCARD)
+        mid.pack(side="left", padx=S(12), fill="x", expand=True)
+        d["st"] = tk.Label(mid, text="待機中", bg=GCARD, fg="#222", font=self.font(10, True), anchor="w")
+        d["st"].pack(side="left")
+        d["lap"] = tk.Label(mid, text="", bg=GCARD, fg="#888", font=self.font(9), anchor="w")
+        d["lap"].pack(side="left", padx=(S(10), 0))
+        return d
+
+    # ---- その他タブ
+    def build_other(self):
+        S = self.S
+        self.f_other = tk.Frame(self.body, bg=GBG)
+        c = self.card(self.f_other, fill="x")
+        ci = tk.Frame(c, bg=GCARD)
+        ci.pack(fill="x", padx=S(14), pady=S(12))
+        t = tk.Frame(ci, bg=GCARD)
+        t.pack(fill="x")
+        tk.Label(t, text="周回機能", bg=GCARD, fg="#111", font=self.font(11, True)).pack(side="left")
+        tk.Label(t, text="ONにできるのは1つだけ", bg=GCARD, fg="#888", font=self.font(9)).pack(side="left", padx=S(10))
+        self.qo_flow = Flow(ci, GCARD)
+        self.qo_flow.pack(fill="x", pady=(S(8), 0))
+        self.qo_desc = tk.Label(ci, text="", bg=GCARD, fg="#666", font=self.font(9), justify="left", anchor="w", wraplength=S(900))
+        self.qo_desc.pack(fill="x", pady=(S(8), 0))
+        tk.Frame(self.f_other, bg=GBG, height=S(10)).pack()
+        self.qrows = [self.inst_row(self.f_other, i, other=True) for i in range(3)]
+        self.qo_modes_sig = None
+
+    # ------------------------------------------------------------ 操作
+    def set_role(self, i, role):
+        self.act(self.ctrl.set_role, i, role)
+
+    def run_row(self, i):
+        it = self.s["instances"][i] if self.s else None
+        if it and it["running"]:
+            self.act(self.ctrl.stop, i)
+        else:
+            self.act(self.ctrl.start, i)
+
+    def qo_row(self, i):
+        it = self.s["instances"][i] if self.s else None
+        if not it:
+            return
+        if it["running"]:
+            self.act(self.ctrl.stop, i)
+        else:
+            self.act(self.ctrl.start_quest_only, [i])
+
+    def toggle_all(self):
+        s = self.s or {}
+        if self.tab == "other":
+            busy = any(x["running"] and x.get("qo") for x in s.get("instances", []))
+            if busy:
+                self.act(self.ctrl.stop_quest_only)
+            else:
+                self.act(self.ctrl.start_quest_only, [0, 1, 2])
+        else:
+            any_run = any(x["running"] for x in s.get("instances", []))
+            self.act(self.ctrl.stop_all if any_run else self.ctrl.start_all)
+
+    def toggle_item(self):
+        self.act(self.ctrl.set_item, not (self.s or {}).get("item_on"))
+
+    def toggle_kz(self):
+        self.act(self.ctrl.set_kizuna, not (self.s or {}).get("kizuna_on"))
+
+    def toggle_au(self):
+        self.act(self.ctrl.set_auto_update, not (self.s or {}).get("auto_update"))
+
+    def rot(self, d):
+        n = max(0, min(99, int((self.s or {}).get("rotate_n") or 0) + d))
+        self.act(self.ctrl.set_rotate, n)
+
+    def update_quests(self):
+        self.act(self.ctrl.update_quests)
+
+    def pick_mode(self, mid):
+        on = (self.s or {}).get("qo_mode") == mid
+        self.act(self.ctrl.set_qo_mode, "" if on else mid)
+
+    # ---- 更新
+    def upd_click(self):
+        up = (self.s or {}).get("update") or {}
+        if self.upd_busy:
+            return
+        if up.get("new"):
+            from tkinter import messagebox
+            if not messagebox.askyesno("更新", "v%s に更新します。\n動いている周回は止まり、ツールが自動で再起動します。\nよろしいですか?" % up.get("latest"), parent=self.root):
+                return
+            self.upd_busy = True
+            self.say("更新しています…", 30)
+
+            def done(r):
+                self.upd_busy = False
+                self.say((r or {}).get("msg") or "失敗しました")
+            self.bg(self.ctrl.update_apply, cb=done)
+        else:
+            self.upd_busy = True
+            self.say("確認しています…", 30)
+
+            def done2(r):
+                self.upd_busy = False
+                self.say((r or {}).get("msg") or ("新しい版 v%s があります" % r["latest"] if r and r.get("new") else "最新です(v%s)" % APP_VERSION))
+                self.refresh()
+            self.bg(self.ctrl.update_check, cb=done2)
+
+    # ------------------------------------------------------------ クエスト選択
+    def quests(self):
+        return self.ctrl.quests or []
+
+    def build_chips(self):
+        S = self.S
+        qs = self.quests()
+
+        def chip(label, on, cmd, color=None):
+            kind = "dark" if on else "gray"
+            return self.btn(self.attr_flow, label, cmd, kind, h=26, size=9)
+        items = [self.btn(self.attr_flow, "すべて", lambda: self.set_filter(attr=""), "dark" if not self.f_attr else "gray", h=26, size=9)]
+        for a in ATTRS:
+            items.append(self.btn(self.attr_flow, a + "属性", (lambda aa=a: self.set_filter(attr=aa)),
+                                  "dark" if self.f_attr == a else "gray", h=26, size=9))
+        self.attr_flow.set_items(items)
+        order = (self.s or {}).get("diff_order") or []
+        ds = sorted({q.get("diff") for q in qs if q.get("diff")},
+                    key=lambda x: (order.index(x) if x in order else 99))
+        di = [self.btn(self.diff_flow, "全難易度", lambda: self.set_filter(diff=""), "dark" if not self.f_diff else "gray", h=26, size=9)]
+        for d in ds:
+            di.append(self.btn(self.diff_flow, d, (lambda dd=d: self.set_filter(diff=dd)),
+                               "dark" if self.f_diff == d else "gray", h=26, size=9))
+        self.diff_flow.set_items(di)
+
+    def set_filter(self, attr=None, diff=None):
+        if attr is not None:
+            self.f_attr = attr
+        if diff is not None:
+            self.f_diff = diff
+        self.build_chips()
+        if self.pop is not None or self.root.focus_get() is self.entry:
+            self.suggest()
+
+    def candidates(self):
+        txt = self.entry.get().strip()
+        if txt == self.ph:
+            txt = ""
+        k = _norm_kana(txt)
+        qs = [q for q in self.quests() if (not self.f_attr or q.get("attr") == self.f_attr)
+              and (not self.f_diff or q.get("diff") == self.f_diff) and (not k or k in _norm_kana(q["monster"]))]
+        out = []
+        if not txt:
+            out += [dict(h, hist=True) for h in list(self.ctrl.history)[:5]]
+        out += qs[:200]
+        if txt and not any(q["monster"] == txt for q in self.quests()):
+            out.append({"monster": txt, "attr": "", "diff": "", "free": True})
+        return out
+
+    def suggest(self):
+        S = self.S
+        self.sugg = self.candidates()
+        self.sel = 0 if self.sugg else -1
+        if not self.sugg:
+            self.close_pop()
+            return
+        if self.pop is None:
+            p = self.pop = tk.Toplevel(self.root)
+            p.overrideredirect(True)
+            try:
+                p.attributes("-topmost", True)
+            except Exception:
+                pass
+            p.configure(bg=GLINE)
+            self.lb = tk.Listbox(p, bd=0, highlightthickness=0, relief="flat", activestyle="none", font=self.font(10),
+                                 bg="#ffffff", fg="#111", selectbackground="#111", selectforeground="#fff",
+                                 height=10, exportselection=False)
+            self.lb.pack(fill="both", expand=True, padx=1, pady=1)
+            self.lb.bind("<ButtonRelease-1>", self.lb_click)
+        self.lb.delete(0, "end")
+        for q in self.sugg:
+            if q.get("free"):
+                self.lb.insert("end", "「%s」でそのまま検索" % q["monster"])
+            else:
+                tag = "  ".join(x for x in (q.get("attr", ""), q.get("diff", "")) if x)
+                pre = "★ " if q.get("hist") else ""
+                self.lb.insert("end", pre + q["monster"] + ("    " + tag if tag else ""))
+        self.lb.configure(height=min(10, len(self.sugg)))
+        self.lb.selection_clear(0, "end")
+        self.lb.selection_set(0)
+        self.root.update_idletasks()
+        x = self.entry.winfo_rootx()
+        y = self.entry.winfo_rooty() + self.entry.winfo_height() + S(2)
+        self.pop.geometry("%dx%d+%d+%d" % (self.entry.winfo_width(), self.lb.winfo_reqheight() + 2, x, y))
+        self.pop.lift()
+
+    def close_pop(self):
+        if self.pop is not None:
+            try:
+                self.pop.destroy()
+            except Exception:
+                pass
+            self.pop = None
+        self.sugg, self.sel = [], -1
+
+    def move_sel(self, d):
+        if not self.sugg or self.pop is None:
+            self.suggest()
+            return "break"
+        self.sel = max(0, min(len(self.sugg) - 1, self.sel + d))
+        self.lb.selection_clear(0, "end")
+        self.lb.selection_set(self.sel)
+        self.lb.see(self.sel)
+        return "break"
+
+    def lb_click(self, e):
+        try:
+            q = self.sugg[self.lb.nearest(e.y)]
+        except Exception:
+            return
+        self.pick(q["monster"], q.get("attr", ""), q.get("diff", ""))
+
+    def e_in(self, e=None):
+        if self.entry.get() == self.ph:
+            self.entry.delete(0, "end")
+        self.entry.configure(fg="#111")
+        self.suggest()
+
+    def e_out(self):
+        try:
+            if self.root.focus_get() is not self.entry:
+                self.close_pop()
+                self.entry.delete(0, "end")
+                self.entry.insert(0, self.ph)
+                self.entry.configure(fg="#999")
+        except Exception:
+            pass
+
+    def e_key(self, e):
+        if e.keysym in ("Return", "Escape", "Down", "Up", "Tab", "Shift_L", "Shift_R", "Control_L", "Control_R"):
+            return
+        self.suggest()
+
+    def e_enter(self):
+        if self.sugg and 0 <= self.sel < len(self.sugg):
+            q = self.sugg[self.sel]
+            self.pick(q["monster"], q.get("attr", ""), q.get("diff", ""))
+        else:
+            t = self.entry.get().strip()
+            if t and t != self.ph:
+                self.pick(t)
+
+    def pick(self, monster, attr="", diff=""):
+        self.ctrl.set_monster(monster, attr, diff)
+        self.close_pop()
+        self.body.focus_set()
+        self.say("選択: " + monster)
+        self.refresh()
+
+    def clear_pick(self):
+        self.ctrl.set_monster("", "", "")
+        self.refresh()
+
+    def render_picked(self, s):
+        sig = (s.get("monster"), json.dumps(s.get("pick") or {}, sort_keys=True), json.dumps(s.get("history") or [], sort_keys=True))
+        if self.sig.get("picked") == sig:
+            return
+        self.sig["picked"] = sig
+        S = self.S
+        for w in self.picked.winfo_children():
+            w.destroy()
+        m = s.get("monster") or ""
+        if not m:
+            tk.Label(self.picked, text="未選択(ショートカット設定済みならそのままでOK)", bg=GCARD, fg="#888", font=self.font(9)).pack(side="left")
+        else:
+            pk = s.get("pick") or {}
+            tk.Label(self.picked, text="選択中", bg=GCARD, fg="#888", font=self.font(9)).pack(side="left", padx=(0, S(8)))
+            if pk.get("attr"):
+                tk.Label(self.picked, text=pk["attr"], bg=ATTR_COL.get(pk["attr"], "#999"), fg="#fff",
+                         font=self.font(9, True), width=2).pack(side="left", padx=(0, S(6)))
+            tk.Label(self.picked, text=m, bg=GCARD, fg="#111", font=self.font(11, True)).pack(side="left")
+            if pk.get("diff"):
+                tk.Label(self.picked, text=pk["diff"], bg="#e6e6e6", fg="#333", font=self.font(9, True), padx=6).pack(side="left", padx=(S(8), 0))
+            self.btn(self.picked, "✕", self.clear_pick, "gray", w=S(28), h=24, size=9).pack(side="left", padx=(S(10), 0))
+        hs = s.get("history") or []
+        items = []
+        if hs:
+            items.append(tk.Label(self.hist, text="履歴", bg=GCARD, fg="#888", font=self.font(9)))
+        for q in hs:
+            lab = q["monster"] + ("(%s)" % q["diff"] if q.get("diff") else "")
+            items.append(self.btn(self.hist, lab, (lambda qq=q: self.pick(qq["monster"], qq.get("attr", ""), qq.get("diff", ""))), "soft", h=24, size=9, bold=False))
+        self.hist.set_items(items)
+
+    # ------------------------------------------------------------ 表示の更新
+    def refresh(self):
+        s = self.s = self.ctrl.state(local=True)
+        S = self.S
+        insts = s["instances"]
+        any_run = any(x["running"] for x in insts)
+        qo_busy = any(x["running"] and x.get("qo") for x in insts)
+
+        up = s.get("update") or {}
+        self.b_upd.update_btn(text=("⬆ 更新あり v" + up["latest"]) if up.get("new") else ("v" + (up.get("cur") or APP_VERSION)),
+                              color="#111111" if up.get("new") else "#ffffff", hover="#333333" if up.get("new") else "#f0f0f0",
+                              fg="#ffffff" if up.get("new") else "#333333")
+        self.note.configure(text="スマホ操作: ポート %s(キー付きリンクのみ)" % s.get("port"))
+        if s.get("quests_rev") != self.qrev:
+            self.qrev = s.get("quests_rev")
+            self.build_chips()
+        m = re.match(r"\d+-(\d+)-(\d+)", s.get("quest_updated") or "")
+        self.qinfo.configure(text=("%s件%s" % (s["quest_total"], (" ・%d/%d更新" % (int(m.group(1)), int(m.group(2)))) if m else "")) if s.get("quest_total") else "")
+
+        def tog(b, text, on):
+            b.update_btn(text=text, color="#111111" if on else "#ececec", hover="#333333" if on else "#dddddd",
+                         fg="#ffffff" if on else "#555555")
+        tog(self.b_item, "宝箱アイテム " + ("ON" if s.get("item_on") else "OFF"), s.get("item_on"))
+        tog(self.b_au, "自動更新 " + ("ON" if s.get("auto_update") else "OFF"), s.get("auto_update"))
+        tog(self.b_kz, "絆メーター確認 " + ("ON" if s.get("kizuna_on") else "OFF"), s.get("kizuna_on"))
+        n = int(s.get("rotate_n") or 0)
+        self.rot_n.configure(text=str(n))
+        self.rot_u.configure(text="周ごと" if n else "交代なし")
+        self.render_picked(s)
+
+        if self.tab == "main":
+            for i, d in enumerate(self.rows):
+                it = insts[i]
+                for role, b in d["seg"].items():
+                    on = (it["role"] == role)
+                    b.update_btn(color="#111111" if on else "#ffffff", hover="#333333" if on else "#f0f0f0",
+                                 fg="#ffffff" if on else ("#bbbbbb" if it["running"] else "#333333"))
+                d["st"].configure(text=it["status"] if it["running"] else "待機中")
+                d["lap"].configure(text=("%d周完了" % it["lap"]) if it.get("lap") else "")
+                d["run"].update_btn(text="停止" if it["running"] else "開始", color="#4a4a4a" if it["running"] else "#111111",
+                                    hover="#333333")
+            self.b_all.update_btn(text="全台停止" if any_run else "全台開始", color="#4a4a4a" if any_run else "#111111")
+            self.render_log(s)
+        else:
+            modes = s.get("qo_modes") or []
+            sig = tuple(m["id"] for m in modes)
+            if sig != self.qo_modes_sig:
+                self.qo_modes_sig = sig
+                self.qo_flow.set_items([self.btn(self.qo_flow, m["name"], (lambda mm=m["id"]: self.pick_mode(mm)), "gray", h=30, size=9) for m in modes])
+            for b, m in zip(self.qo_flow.items, modes):
+                on = (s.get("qo_mode") == m["id"])
+                b.update_btn(text=m["name"] + (" ON" if on else " OFF"), color="#111111" if on else ("#ececec" if (qo_busy and not on) else "#ffffff"),
+                             hover="#333333" if on else "#f0f0f0", fg="#ffffff" if on else "#555555")
+            cur = next((m for m in modes if m["id"] == s.get("qo_mode")), None)
+            self.qo_desc.configure(text=cur["desc"] if cur else "周回機能をONにすると、ここから台ごとに開始できます。")
+            for i, d in enumerate(self.qrows):
+                it = insts[i]
+                if it["running"] and it.get("qo"):
+                    t = it["status"]
+                elif it["running"]:
+                    t = "周回中のため使えません"
+                else:
+                    t = it.get("qo_last") or "待機中"
+                d["st"].configure(text=t)
+                dis = (it["running"] and not it.get("qo")) or (not it["running"] and not s.get("qo_mode"))
+                if dis:
+                    d["run"].update_btn(text="停止" if it["running"] else "開始", color="#ececec", hover="#ececec", fg="#9a9a9a")
+                else:
+                    d["run"].update_btn(text="停止" if it["running"] else "開始", color="#4a4a4a" if it["running"] else "#111111",
+                                        hover="#333333", fg="#ffffff")
+            dis = (not qo_busy) and (not s.get("qo_mode"))
+            self.b_all.update_btn(text="全台停止" if qo_busy else "全台開始",
+                                  color="#ececec" if dis else ("#4a4a4a" if qo_busy else "#111111"), fg="#9a9a9a" if dis else "#ffffff")
+
+    def render_log(self, s):
+        logs = s.get("logs") or []
+        sig = (len(logs), logs[-1] if logs else "")
+        if self.sig.get("log") == sig:
+            return
+        self.sig["log"] = sig
+        serials = [x["serial"] for x in s["instances"]]
+
+        def fix(l):
+            return re.sub(r"emu(\d+)", lambda m: (CIRC[serials.index("emulator-" + m.group(1))] if ("emulator-" + m.group(1)) in serials else m.group(0)), l)
+        at_end = self.log.yview()[1] >= 0.98
+        self.log.configure(state="normal")
+        self.log.delete("1.0", "end")
+        self.log.insert("end", "\n".join(fix(l) for l in logs))
+        self.log.configure(state="disabled")
+        if at_end:
+            self.log.see("end")
+
+    # ------------------------------------------------------------ ダイアログ
+    def dialog(self, title, w, h):
+        S = self.S
+        d = tk.Toplevel(self.root)
+        d.title(title)
+        d.configure(bg=GCARD)
+        d.transient(self.root)
+        ww, hh = S(w), min(S(h), self.root.winfo_screenheight() - S(90))
+        try:
+            x = max(0, self.root.winfo_rootx() + (self.root.winfo_width() - ww) // 2)
+            y = max(0, self.root.winfo_rooty() + (self.root.winfo_height() - hh) // 3)
+        except Exception:
+            x = y = 60
+        d.geometry("%dx%d+%d+%d" % (ww, hh, x, y))
+        try:
+            ico = app_icon_path("shoko_loop")
+            if ico:
+                d.iconbitmap(ico)
+        except Exception:
+            pass
+        return d
+
+    def open_phone(self):
+        S = self.S
+        s = self.ctrl.state(local=True)
+        d = self.dialog("スマホから操作", 640, 420)
+        pad = tk.Frame(d, bg=GCARD)
+        pad.pack(fill="both", expand=True, padx=S(20), pady=S(16))
+        tk.Label(pad, text="スマホから操作", bg=GCARD, fg="#111", font=self.font(14, True)).pack(anchor="w")
+        tk.Label(pad, text="PCとスマホの両方でTailscaleをオンにして、スマホのブラウザで次のどれかを開きます。", bg=GCARD, fg="#666",
+                 font=self.font(9), wraplength=S(580), justify="left").pack(anchor="w", pady=(S(6), S(8)))
+        tk.Label(pad, text="リンクの「?k=…」はアクセスキーです。このリンクを知っている人は操作できるので、他の人に送らないでください。漏れたら設定の「再発行」で無効にできます。",
+                 bg="#f4f4f4", fg="#444", font=self.font(9), wraplength=S(580), justify="left", padx=10, pady=8).pack(fill="x")
+        urls = s.get("urls") or []
+        for x in urls:
+            row = tk.Frame(pad, bg=GCARD)
+            row.pack(fill="x", pady=(S(8), 0))
+            tk.Label(row, text=x["url"] + ("  (%s)" % x["label"] if x.get("label") else ""), bg=GCARD, fg="#111",
+                     font=("Consolas", 9), anchor="w", wraplength=S(470), justify="left").pack(side="left", fill="x", expand=True)
+            self.btn(row, "コピー", (lambda u=x["url"]: self.copy(u)), "gray", h=26, size=9).pack(side="right")
+        if not urls:
+            tk.Label(pad, text="アドレスを取得できませんでした。TailscaleのPC名または100.x.x.x のアドレスで ポート %s を開いてください。" % s.get("port"),
+                     bg=GCARD, fg="#666", font=self.font(9), wraplength=S(580), justify="left").pack(anchor="w", pady=S(8))
+        self.btn(pad, "閉じる", d.destroy, "gray", w=S(100), h=32).pack(anchor="e", side="bottom")
+
+    def copy(self, text):
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+            self.say("コピーしました")
+        except Exception:
+            pass
+
+    def open_settings(self):
+        S = self.S
+        s = self.ctrl.state(local=True)
+        d = self.dialog("設定", 700, 820)
+        outer = tk.Frame(d, bg=GCARD)
+        outer.pack(fill="both", expand=True)
+        foot = tk.Frame(outer, bg=GCARD)
+        foot.pack(side="bottom", fill="x", padx=S(20), pady=S(12))
+        cv = tk.Canvas(outer, bg=GCARD, highlightthickness=0)
+        sb = tk.Scrollbar(outer, command=cv.yview)
+        cv.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        cv.pack(side="left", fill="both", expand=True)
+        pad = tk.Frame(cv, bg=GCARD)
+        win = cv.create_window(0, 0, window=pad, anchor="nw")
+        pad.bind("<Configure>", lambda e: cv.configure(scrollregion=cv.bbox("all")))
+        cv.bind("<Configure>", lambda e: cv.itemconfigure(win, width=e.width))
+        d.bind("<MouseWheel>", lambda e: cv.yview_scroll(int(-e.delta / 120), "units"))
+        inner = tk.Frame(pad, bg=GCARD)
+        inner.pack(fill="x", padx=S(20), pady=S(14))
+        st = s["settings"]
+        V = {}
+
+        def field(label, key, val="", secret=False, hint=""):
+            tk.Label(inner, text=label, bg=GCARD, fg="#555", font=self.font(9, True), anchor="w").pack(fill="x", pady=(S(8), S(2)))
+            e = tk.Entry(inner, font=self.font(10), relief="flat", bg="#f4f4f4", fg="#111", insertbackground="#111",
+                         highlightthickness=1, highlightbackground="#dcdcdc", highlightcolor="#111", show="*" if secret else "")
+            e.pack(fill="x", ipady=S(4))
+            e.insert(0, val)
+            V[key] = e
+            return e
+
+        def head(text):
+            tk.Frame(inner, bg=GLINE, height=1).pack(fill="x", pady=(S(14), 0))
+            tk.Label(inner, text=text, bg=GCARD, fg="#111", font=self.font(11, True), anchor="w").pack(fill="x", pady=(S(8), 0))
+
+        tk.Label(inner, text="設定", bg=GCARD, fg="#111", font=self.font(14, True), anchor="w").pack(fill="x")
+        field("ADBパス", "adb", st.get("adb", ""))
+        for i in range(3):
+            field("%d台目" % (i + 1), "s%d" % i, insts_serial(s, i))
+        head("スマホ用アクセスキー")
+        ke = field("固定のキー(自分で決めた文字列に変更もできます)", "key", s.get("key") or "")
+        kr = tk.Frame(inner, bg=GCARD)
+        kr.pack(fill="x", pady=(S(6), 0))
+        self.btn(kr, "コピー", lambda: self.copy(V["key"].get()), "gray", h=26, size=9).pack(side="left", padx=(0, S(6)))
+
+        def newkey():
+            from tkinter import messagebox
+            if messagebox.askyesno("再発行", "アクセスキーを再発行します。スマホは新しいリンクで開き直す必要があります。\nよろしいですか?", parent=d):
+                def done(r):
+                    self.say((r or {}).get("msg") or "")
+                    V["key"].delete(0, "end")
+                    V["key"].insert(0, self.ctrl.cfg.get("key", ""))
+                self.bg(self.ctrl.new_key, cb=done)
+        self.btn(kr, "再発行", newkey, "gray", h=26, size=9).pack(side="left")
+
+        head("停止の通知(Discord)")
+        field("Webhook URL " + ("(設定済み)" if s.get("discord_set") else "(未設定)"), "durl", "", secret=True)
+        field("同じ画面で止まったら停止して通知(分。0で無効)", "stuck", str(s.get("stuck_min", 0)))
+        dr = tk.Frame(inner, bg=GCARD)
+        dr.pack(fill="x", pady=(S(6), 0))
+
+        def save_url():
+            u = V["durl"].get().strip()
+            if u:
+                r = self.ctrl.set_notify(u, None)
+                V["durl"].delete(0, "end")
+                return r
+            return {"ok": True}
+        self.btn(dr, "テスト送信", lambda: self.bg(lambda: (save_url(), self.ctrl.notify_test())[1], cb=lambda r: self.say(r.get("msg", ""))), "gray", h=26, size=9).pack(side="left", padx=(0, S(6)))
+        self.btn(dr, "URLを削除", lambda: self.act(self.ctrl.clear_discord), "gray", h=26, size=9).pack(side="left")
+
+        head("Discordから操作(Bot) (%s)" % (s.get("bot_status") or "未設定"))
+        tk.Label(inner, text="接続すると専用チャンネルに操作パネルが出ます。", bg=GCARD, fg="#777", font=self.font(9), anchor="w").pack(fill="x")
+        ids = s.get("bot_ids") or [False, False]
+        field("Botトークン", "btok", "", secret=True)
+        field("チャンネルID" + (" (設定済み)" if ids and ids[0] else ""), "bch", "")
+        field("あなたのユーザーID" + (" (設定済み)" if len(ids) > 1 and ids[1] else ""), "bow", "")
+        br = tk.Frame(inner, bg=GCARD)
+        br.pack(fill="x", pady=(S(6), 0))
+
+        def bot_save():
+            t, c, o = V["btok"].get().strip(), V["bch"].get().strip(), V["bow"].get().strip()
+            r = self.ctrl.set_bot(t or None, c or None, o or None)
+            if r.get("ok"):
+                for k in ("btok", "bch", "bow"):
+                    V[k].delete(0, "end")
+            return r
+        self.btn(br, "保存して接続", lambda: self.bg(bot_save, cb=lambda r: self.say(r.get("msg") or "保存しました。接続を確認します…")), "gray", h=26, size=9).pack(side="left", padx=(0, S(6)))
+        self.btn(br, "テスト送信", lambda: self.bg(lambda: (bot_save(), self.ctrl.bot_test())[1], cb=lambda r: self.say(r.get("msg", ""))), "gray", h=26, size=9).pack(side="left", padx=(0, S(6)))
+        self.btn(br, "解除", lambda: self.act(self.ctrl.clear_bot), "gray", h=26, size=9).pack(side="left")
+
+        head("そのほか")
+        lan = tk.BooleanVar(value=bool(st.get("allow_lan")))
+        tk.Checkbutton(inner, text="同じLAN内の端末からも操作を許可(Tailscale以外)", variable=lan, bg=GCARD, activebackground=GCARD,
+                       font=self.font(10), anchor="w").pack(fill="x", pady=(S(6), 0))
+        orow = tk.Frame(inner, bg=GCARD)
+        orow.pack(fill="x", pady=(S(8), 0))
+        self.btn(orow, "ホストのADBKeyboardを設定", lambda: self.act(self.ctrl.setup_kb), "gray", h=26, size=9).pack(side="left", padx=(0, S(6)))
+        self.btn(orow, "通常のキーボードに戻す(合言葉入力など)", lambda: self.act(self.ctrl.kb_normal), "gray", h=26, size=9).pack(side="left", padx=(0, S(6)))
+        orow2 = tk.Frame(inner, bg=GCARD)
+        orow2.pack(fill="x", pady=(S(6), 0))
+
+        def open_debug():
+            try:
+                os.makedirs(DEBUG_DIR, exist_ok=True)
+                os.startfile(DEBUG_DIR)
+            except Exception as e:
+                self.say("開けませんでした: %s" % e)
+        self.btn(orow2, "debugフォルダを開く", open_debug, "gray", h=26, size=9).pack(side="left")
+        tk.Label(inner, text="書庫周回ツール v%s / ポート %s" % (s.get("version"), s.get("port")), bg=GCARD, fg="#999",
+                 font=self.font(9), anchor="w").pack(fill="x", pady=(S(14), 0))
+
+        def save():
+            body = {"adb": V["adb"].get().strip(), "serials": [V["s%d" % i].get().strip() for i in range(3)], "allow_lan": bool(lan.get())}
+            key = V["key"].get().strip()
+
+            def work():
+                if key and key != (self.ctrl.cfg.get("key") or ""):
+                    r = self.ctrl.set_key(key)
+                    if not r.get("ok"):
+                        return r
+                nb = self.ctrl.set_notify(V["durl"].get().strip() or None, int(V["stuck"].get().strip() or 0) if V["stuck"].get().strip().isdigit() else 0)
+                if not nb.get("ok"):
+                    return nb
+                return self.ctrl.save_settings(body)
+
+            def done(r):
+                self.say((r or {}).get("msg") or "保存しました")
+                if (r or {}).get("ok"):
+                    d.destroy()
+                self.refresh()
+            self.bg(work, cb=done)
+
+        def quit_tool():
+            from tkinter import messagebox
+            if messagebox.askyesno("終了", "ツールを終了します。周回も止まります。よろしいですか?", parent=d):
+                self.quit()
+        self.btn(foot, "保存", save, "dark", w=S(100), h=34).pack(side="left")
+        self.btn(foot, "閉じる", d.destroy, "gray", w=S(100), h=34).pack(side="left", padx=(S(8), 0))
+        self.btn(foot, "ツールを終了", quit_tool, "soft", h=34).pack(side="right")
+
+
+def insts_serial(s, i):
+    try:
+        return s["instances"][i]["serial"]
+    except Exception:
+        return ""
 
 
 # ---------------------------------------------------------------- 制御(Web UIから呼ばれる)
@@ -2544,7 +3531,7 @@ class Controller:
             return True
         self.mini_active = True
         self.bye_at = 0
-        self.native_mini = NativeMini(self, self._mini_back)
+        self.native_mini = NativeMini(self, self._mini_back, host=(self.gui.root if self.gui else None))
         self.native_mini.start()
         return True
 
@@ -2554,6 +3541,10 @@ class Controller:
         save_config(self.cfg)
         self.bye_at = 0
         self.last_local_poll = 0
+        if self.gui:                       # tkinterの通常画面に戻す
+            self.mini_active = False
+            self.gui.restore()
+            return
         try:
             open_app_window("http://127.0.0.1:%d/" % WEB_PORT, "1500,660")
         finally:
@@ -3052,6 +4043,7 @@ class Controller:
     bye_at = 0
     mini_active = False          # 枠なしのミニ表示を出している間は、ブラウザの画面が無くても終了しない
     native_mini = None
+    gui = None                   # PC用の通常画面(tkinter)。使っているときだけ入る
     last_local_poll = 0
 
     def shutdown(self):
@@ -3443,6 +4435,9 @@ def make_handler(ctrl):
                 save_config(ctrl.cfg)
                 ctrl.bye_at = 0
                 ctrl.last_local_poll = 0
+                if ctrl.gui:                                # PC画面(tkinter)の切り替え
+                    ctrl.gui.root.after(0, ctrl.gui.to_mini if mini else ctrl.gui.restore)
+                    return {"ok": True}
                 if mini and ctrl.show_native_mini():       # 枠なし・常に手前のミニ表示
                     return {"ok": True}
                 ctrl.mini_active = False
@@ -3551,6 +4546,7 @@ def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     url = "http://127.0.0.1:%d/" % WEB_PORT
     no_window = "--no-window" in argv
+    use_gui = NATIVE_MINI_OK and "--web" not in argv       # PCの画面はtkinter(Edgeは使わない)。--web でブラウザ表示
     def view_args(cfg):
         return (url + "mini", "870,165") if cfg.get("last_view") == "mini" else (url, "1500,660")
     if os.environ.get("MONST_RESTART_WAIT"):      # 更新後の再起動: 古いほうが終わるのを待つ
@@ -3559,7 +4555,15 @@ def main(argv=None):
             time.sleep(0.4)
     if probe_running():                      # すでに起動中なら画面だけ開く
         if not no_window:
-            open_app_window(*view_args(load_config()))
+            if use_gui:                      # 動いているほうの画面を前に出す
+                try:
+                    rq = urllib.request.Request("http://127.0.0.1:%d/api/open_window" % WEB_PORT, data=b'{"kind":"normal"}',
+                                                headers={"Content-Type": "application/json"})
+                    urllib.request.urlopen(rq, timeout=3).read()
+                except Exception:
+                    pass
+            else:
+                open_app_window(*view_args(load_config()))
         return 0
     try:
         ctrl = Controller()
@@ -3573,6 +4577,19 @@ def main(argv=None):
         return 1
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     threading.Thread(target=ctrl._update_loop, daemon=True).start()
+    if not no_window and use_gui:
+        try:
+            MainGui(ctrl).run()               # 画面を閉じるまでここで動く
+            ctrl.shutdown()
+            srv.shutdown()
+            return 0
+        except Exception as e:
+            ctrl.gui = None
+            ctrl.log("全体", "PC画面(tkinter)を開けませんでした(%s)。ブラウザで開きます" % e)
+            if ctrl.quit_ev.is_set():
+                ctrl.shutdown()
+                return 0
+            use_gui = False
     if not no_window:
         if ctrl.cfg.get("last_view") == "mini" and ctrl.show_native_mini():
             pass

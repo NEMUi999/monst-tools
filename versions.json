@@ -1,10 +1,10 @@
 {
  "shoko_loop": {
-  "version": "5.6",
-  "sha256": "aa2d2e6ce89ab78031fe0a6e2c1a90e66edb2f72eeaf1ce0120082fcea3a370a"
+  "version": "5.7",
+  "sha256": "e3bf172035436acbd9bfb0c139edde47a1dd01162d1bd6086a80d7909e7b6bfa"
  },
  "folder_swap": {
-  "version": "7.3",
-  "sha256": "f00543a81563545ec2c9d7e4d428032077ef4486402f4e645022f7f263495daf"
+  "version": "7.4",
+  "sha256": "c9d723c14a2c4fa273e672fceeb90cd3d2215626eb9da9be7d14318d232dbe16"
  }
 }
