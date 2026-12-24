@@ -71,7 +71,7 @@ GW_URL = "https://xn--eckwa2aa3a9c8j8bve9d.gamewith.jp/article/show/36025"  # Ga
 
 WEB_PORT = 8767                                          # スマホ操作/画面用のポート(固定)
 DEFAULT_ADB = r"C:\LDPlayer\LDPlayer9\adb.exe"
-APP_VERSION = "5.8"
+APP_VERSION = "5.9"
 
 REF_W, REF_H = 432, 768  # 画像認識・座標の基準解像度(スクショと同じ)
 
@@ -2113,39 +2113,144 @@ def attr_img(attr, px):
     return photo
 
 
-class IconBtn(MiniBtn if NATIVE_MINI_OK else object):
-    """文字の左に小さな絵が付く丸いボタン"""
+def _hex2rgb(h):
+    return [int(h[1:3], 16), int(h[3:5], 16), int(h[5:7], 16)]
+
+
+def _rgb2hex(c):
+    return "#%02x%02x%02x" % tuple(max(0, min(255, int(round(v)))) for v in c)
+
+
+class AnimBtn(MiniBtn if NATIVE_MINI_OK else object):
+    """丸いボタン。マウスを乗せる・押す・状態が変わるとき、色がなめらかに移り変わる。文字の左に小さな絵も付けられる"""
 
     def __init__(self, parent, text, cmd, w, h, color, hover, fg, font, bg, border="", icon=None):
         self.icon = icon
+        self._job = None
+        self._press = False
+        self._cur = _hex2rgb(color)
+        self._curfg = _hex2rgb(fg)
         super().__init__(parent, text, cmd, w, h, color, hover, fg, font, bg=bg, border=border)
+        self.bind("<ButtonPress-1>", self._down)
+        self.bind("<ButtonRelease-1>", self._up, add="+")
+
+    def _target(self):
+        base = _hex2rgb(self.hover if self._in else self.color)
+        if self._press:
+            base = [v * 0.86 for v in base]
+        return base
+
+    def _down(self, e):
+        self._press = True
+        self._kick()
+
+    def _up(self, e):
+        self._press = False
+        self._kick()
+
+    def _set_in(self, v):
+        self._in = v
+        if not v:
+            self._press = False
+        self._kick()
+
+    def update_btn(self, text=None, color=None, hover=None, fg=None, border=None):
+        ch = False
+        for k, v in (("text", text), ("color", color), ("hover", hover), ("fg", fg), ("border", border)):
+            if v is not None and getattr(self, k) != v:
+                setattr(self, k, v)
+                ch = True
+        if ch:
+            self._kick()
+            if text is not None:
+                self.draw()
+
+    def _kick(self):
+        if self._job is None:
+            self._job = self.after(16, self._step)
+
+    def _step(self):
+        self._job = None
+        t, tf = self._target(), _hex2rgb(self.fg)
+        done = True
+        for cur, tgt in ((self._cur, t), (self._curfg, tf)):
+            for i in range(3):
+                d = tgt[i] - cur[i]
+                if abs(d) > 2:
+                    cur[i] += d * 0.38
+                    done = False
+                else:
+                    cur[i] = tgt[i]
+        self.draw()
+        if not done:
+            self._job = self.after(16, self._step)
 
     def draw(self):
         self.delete("all")
-        col = self.hover if self._in else self.color
+        col = _rgb2hex(self._cur)
+        fg = _rgb2hex(self._curfg)
         r = max(2, min(self.r, self.h // 2, self.w // 2))
         img = rr_img(self.w, self.h, r, col, self.bgc, self.border, 2 if self.border else 0)
         if img is not None:
             self.create_image(0, 0, image=img, anchor="nw")
-        ic = getattr(self, "icon", None)
+        ic = self.icon
         if ic is not None:
             tw = tkfont.Font(font=self.font).measure(self.text)
             gap = 6
             x0 = (self.w - (ic.width() + gap + tw)) // 2
             self.create_image(x0, self.h // 2, image=ic, anchor="w")
-            self.create_text(x0 + ic.width() + gap, self.h // 2, text=self.text, fill=self.fg, font=self.font, anchor="w")
+            self.create_text(x0 + ic.width() + gap, self.h // 2, text=self.text, fill=fg, font=self.font, anchor="w")
         else:
-            self.create_text(self.w // 2, self.h // 2, text=self.text, fill=self.fg, font=self.font)
+            self.create_text(self.w // 2, self.h // 2, text=self.text, fill=fg, font=self.font)
+
+
+def card_img(w, h, r, fill, bg, border, shadow=True):
+    """やわらかい影つきの角丸カードの画像(なめらか)。cv2が無ければNone"""
+    try:
+        import base64 as _b64
+        k = 3
+        W, H = w * k, h * k
+        m = 5 * k                                   # 影のぶんの余白
+        mask = np.zeros((H, W), np.uint8)
+
+        def rrect(img, x1, y1, x2, y2, rad, val):
+            rad = max(0, min(rad, (x2 - x1) // 2, (y2 - y1) // 2))
+            cv2.rectangle(img, (x1 + rad, y1), (x2 - rad, y2), val, -1)
+            cv2.rectangle(img, (x1, y1 + rad), (x2, y2 - rad), val, -1)
+            for cx, cy in ((x1 + rad, y1 + rad), (x2 - rad, y1 + rad), (x1 + rad, y2 - rad), (x2 - rad, y2 - rad)):
+                cv2.circle(img, (cx, cy), rad, val, -1)
+        base = np.zeros((H, W, 3), np.float32)
+        base[:] = _bgr(bg)
+        if shadow:
+            sh = np.zeros((H, W), np.uint8)
+            rrect(sh, m, m + 2 * k, W - 1 - m, H - 1 - m + 2 * k, r * k, 255)
+            sh = cv2.GaussianBlur(sh, (0, 0), 3.2 * k).astype(np.float32) / 255.0 * 0.16
+            base *= (1.0 - sh[:, :, None])
+        out = base.astype(np.uint8)
+        card = np.zeros((H, W), np.uint8)
+        rrect(card, m, m, W - 1 - m, H - 1 - m, r * k, 255)
+        inner = np.zeros((H, W), np.uint8)
+        bw = 1 * k
+        rrect(inner, m + bw, m + bw, W - 1 - m - bw, H - 1 - m - bw, max(1, r - 1) * k, 255)
+        for msk, col in ((card, border or fill), (inner, fill)):
+            a = (cv2.GaussianBlur(msk, (0, 0), 0.6).astype(np.float32) / 255.0)[:, :, None]
+            out = (out * (1 - a) + np.array(_bgr(col), np.float32) * a).astype(np.uint8)
+        small = cv2.resize(out, (w, h), interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode(".png", small)
+        photo = tk.PhotoImage(data=_b64.b64encode(buf.tobytes()).decode("ascii"))
+    except Exception:
+        photo = None
+    return photo                                      # 使い回さない(持ち主のカードが自分で持っておく)
 
 
 class RCard(tk.Canvas if NATIVE_MINI_OK else object):
-    """角丸の枠(中身は .inner に入れる)。中身の高さに合わせて伸びる"""
+    """角丸でやわらかい影つきの枠(中身は .inner に入れる)。中身の高さに合わせて伸びる"""
 
-    def __init__(self, parent, bg, fill=GCARD, border=GLINE, radius=18, stretch=False):
+    def __init__(self, parent, bg, fill=GCARD, border="#dcdcdc", radius=18, stretch=False, shadow=True):
         super().__init__(parent, bg=bg, highlightthickness=0, bd=0, height=20)
         self.stretch = stretch
-        self.page_bg, self.fill, self.border, self.rad = bg, fill, border, radius
-        self.pad = max(6, radius // 2)
+        self.page_bg, self.fill, self.border, self.rad, self.shadow = bg, fill, border, radius, shadow
+        self.pad = radius // 3 + 1 + (5 if shadow else 0)
         self.inner = tk.Frame(self, bg=fill)
         self.win = self.create_window(self.pad, self.pad, window=self.inner, anchor="nw")
         self._key = None
@@ -2159,20 +2264,28 @@ class RCard(tk.Canvas if NATIVE_MINI_OK else object):
         h = e.height + 2 * self.pad
         if int(self.cget("height")) != h:
             self.configure(height=h)
+            self.after_idle(self._redraw)
+
+    def _redraw(self):
+        try:
+            w, h = self.winfo_width(), self.winfo_height()
+        except Exception:
+            return
+        if w > 20 and h > 10 and (w, h) != self._wh:
+            self._wh = (w, h)
+            self._draw(w, h)
 
     def _cfg(self, e):
         self.itemconfigure(self.win, width=max(10, e.width - 2 * self.pad))
         if self.stretch:
             self.itemconfigure(self.win, height=max(10, e.height - 2 * self.pad))
-        if (e.width, e.height) != self._wh and e.width > 20 and e.height > 20:
+        if (e.width, e.height) != self._wh and e.width > 20 and e.height > 10:
             self._wh = (e.width, e.height)
             self._draw(e.width, e.height)
 
     def _draw(self, w, h):
-        if self._key is not None:
-            _IMG.pop(self._key, None)
-        self._key = (w, h, self.rad, self.fill, self.page_bg, self.border, 1)
-        img = rr_img(w, h, self.rad, self.fill, self.page_bg, self.border, 1)
+        img = card_img(w, h, self.rad, self.fill, self.page_bg, self.border, self.shadow)
+        self._photo = img                                  # 参照を持っておかないと、画像が消えてしまう
         self.delete("bg")
         if img is not None:
             self.create_image(0, 0, image=img, anchor="nw", tags="bg")
@@ -2180,20 +2293,51 @@ class RCard(tk.Canvas if NATIVE_MINI_OK else object):
 
 
 class Seg(tk.Canvas if NATIVE_MINI_OK else object):
-    """ひとつの長丸の中に並ぶ切り替えボタン(選んでいるものだけ黒い丸)"""
+    """ひとつの長丸の中に並ぶ切り替えボタン。選んだものへ黒い丸がスライドして動く"""
 
     def __init__(self, parent, options, cmd, seg_w, h, font, bg):
         self.options, self.cmd, self.font = options, cmd, font
         self.sw, self.h, self.bgc = seg_w, h, bg
         self.value, self.locked = None, False
+        self.pos = None                    # 黒い丸の今の位置(x)
+        self._job = None
         super().__init__(parent, width=seg_w * len(options) + 4, height=h, bg=bg, highlightthickness=0, bd=0, cursor="hand2")
         self.bind("<ButtonRelease-1>", self._click)
         self.draw()
 
+    def _x(self, value):
+        return 2 + self.options.index(value) * self.sw if value in self.options else None
+
     def set(self, value, locked=False):
-        if (value, locked) != (self.value, self.locked):
-            self.value, self.locked = value, locked
+        if (value, locked) == (self.value, self.locked):
+            return
+        first = self.value is None
+        self.value, self.locked = value, locked
+        tx = self._x(value)
+        if self.pos is None or first or tx is None:
+            self.pos = tx
             self.draw()
+        else:
+            self._slide()
+
+    def _slide(self):
+        if self._job is None:
+            self._job = self.after(14, self._anim)
+
+    def _anim(self):
+        self._job = None
+        tx = self._x(self.value)
+        if tx is None or self.pos is None:
+            self.pos = tx
+            self.draw()
+            return
+        d = tx - self.pos
+        if abs(d) < 1.5:
+            self.pos = tx
+        else:
+            self.pos += d * 0.32
+            self._job = self.after(14, self._anim)
+        self.draw()
 
     def _click(self, e):
         i = (e.x - 2) // self.sw
@@ -2206,14 +2350,14 @@ class Seg(tk.Canvas if NATIVE_MINI_OK else object):
         track = rr_img(W, self.h, self.h // 2, "#e4e4e4", self.bgc)
         if track is not None:
             self.create_image(0, 0, image=track, anchor="nw")
+        if self.pos is not None:
+            pill = rr_img(self.sw, self.h - 4, (self.h - 4) // 2, "#111111", "#e4e4e4")
+            if pill is not None:
+                self.create_image(int(round(self.pos)), 2, image=pill, anchor="nw")
         for i, o in enumerate(self.options):
             x = 2 + i * self.sw
-            on = (o == self.value)
-            if on:
-                pill = rr_img(self.sw, self.h - 4, (self.h - 4) // 2, "#111111", "#e4e4e4")
-                if pill is not None:
-                    self.create_image(x, 2, image=pill, anchor="nw")
-            fg = "#ffffff" if on else ("#b5b5b5" if self.locked else "#444444")
+            near = self.pos is not None and abs(self.pos - x) < self.sw * 0.5
+            fg = "#ffffff" if near else ("#b5b5b5" if self.locked else "#444444")
             self.create_text(x + self.sw // 2, self.h // 2, text=o, fill=fg, font=self.font)
 
 
@@ -2269,7 +2413,10 @@ class MainGui:
 
     # ------------------------------------------------------------ 部品
     def font(self, size, bold=False):
-        return (MINI_FONT, size, "bold") if bold else (MINI_FONT, size)
+        if bold:
+            semi = getattr(self, "semi", "")
+            return (semi, size) if semi else (MINI_FONT, size, "bold")
+        return (MINI_FONT, size)
 
     def btn(self, parent, text, cmd, kind="gray", w=None, h=30, size=10, bold=True, icon=None):
         S = self.S
@@ -2277,9 +2424,7 @@ class MainGui:
         f = self.font(size, bold)
         if w is None:
             w = tkfont.Font(font=f).measure(text) + S(30) + ((icon.width() + 6) if icon else 0)
-        if icon is not None:
-            return IconBtn(parent, text, cmd, w, S(h), col, hov, fg, f, bg=parent["bg"], border=bd, icon=icon)
-        return MiniBtn(parent, text, cmd, w, S(h), col, hov, fg, f, bg=parent["bg"], border=bd)
+        return AnimBtn(parent, text, cmd, w, S(h), col, hov, fg, f, bg=parent["bg"], border=bd, icon=icon)
 
     def card(self, parent, stretch=False, **pk):
         rc = RCard(parent, parent["bg"], radius=self.S(18), stretch=stretch)
@@ -2318,6 +2463,12 @@ class MainGui:
             pass
         _IMG.clear()
         self.root = r = tk.Tk()
+        try:
+            fams = set(tkfont.families())
+            if "Yu Gothic UI Semibold" in fams:        # 太字より上品な「やや太い」書体
+                self.semi = "Yu Gothic UI Semibold"
+        except Exception:
+            pass
         r.title("書庫周回")
         r.configure(bg=GBG)
         try:
@@ -2332,7 +2483,7 @@ class MainGui:
             sc = 1.0
         self.S = lambda v: int(round(v * sc))
         S = self.S
-        r.geometry("%dx%d" % (min(S(1120), r.winfo_screenwidth() - S(40)), min(S(800), r.winfo_screenheight() - S(80))))
+        r.geometry("%dx%d" % (min(S(1120), r.winfo_screenwidth() - S(40)), min(S(900), r.winfo_screenheight() - S(80))))
         r.minsize(S(860), S(600))
         r.protocol("WM_DELETE_WINDOW", self.quit)
         self.build()
@@ -2406,7 +2557,7 @@ class MainGui:
         head.pack(fill="x", padx=S(20), pady=(S(14), 0))
         tl = tk.Frame(head, bg=GBG)
         tl.pack(side="left")
-        tk.Label(tl, text="書庫周回", bg=GBG, fg="#111", font=self.font(18, True)).pack(anchor="w")
+        tk.Label(tl, text="書庫周回", bg=GBG, fg="#111", font=self.font(24, True)).pack(anchor="w")
         tk.Label(tl, text="追憶の書庫 マルチ周回", bg=GBG, fg="#777", font=self.font(9)).pack(anchor="w")
         chips = tk.Frame(head, bg=GBG)
         chips.pack(side="right")
@@ -2432,7 +2583,7 @@ class MainGui:
         bar.pack(side="bottom", fill="x")
         bi = tk.Frame(bar, bg=GCARD)
         bi.pack(fill="x", padx=S(20), pady=S(10))
-        self.b_all = self.btn(bi, "全台開始", self.toggle_all, "dark", w=S(260), h=46, size=13)
+        self.b_all = self.btn(bi, "全台開始", self.toggle_all, "dark", w=S(280), h=50, size=14)
         self.b_all.pack(side="left")
         self.toast = tk.Label(bi, text="", bg=GCARD, fg="#111", font=self.font(10, True), anchor="w")
         self.toast.pack(side="left", padx=S(16), fill="x", expand=True)
@@ -2472,13 +2623,13 @@ class MainGui:
         # クエスト選択
         qc = self.card(left, fill="x")
         qi = tk.Frame(qc, bg=GCARD)
-        qi.pack(fill="x", padx=S(14), pady=S(12))
+        qi.pack(fill="x", padx=S(10), pady=S(6))
         top = tk.Frame(qi, bg=GCARD)
         top.pack(fill="x")
-        tk.Label(top, text="クエスト選択", bg=GCARD, fg="#111", font=self.font(11, True)).pack(side="left")
-        self.qinfo = tk.Label(top, text="", bg=GCARD, fg="#888", font=self.font(9))
+        tk.Label(top, text="クエスト選択", bg=GCARD, fg="#111", font=self.font(13, True)).pack(side="left")
+        self.qinfo = tk.Label(top, text="", bg=GCARD, fg="#8a8a8a", font=self.font(9))
         self.qinfo.pack(side="left", padx=S(10))
-        self.btn(top, "一覧を更新", self.update_quests, "gray", h=26, size=9).pack(side="right")
+        self.btn(top, "一覧を更新", self.update_quests, "gray", h=28, size=9).pack(side="right")
         self.attr_flow = Flow(qi, GCARD)
         self.attr_flow.pack(fill="x", pady=(S(8), 0))
         self.diff_flow = Flow(qi, GCARD)
@@ -2489,7 +2640,8 @@ class MainGui:
         self.entry.pack(fill="x", pady=(S(8), 0), ipady=S(6))
         self.entry.insert(0, self.ph)
         self.entry.bind("<FocusIn>", self.e_in)
-        self.entry.bind("<FocusOut>", lambda e: self.root.after(180, self.e_out))
+        self.entry.bind("<FocusOut>", lambda e: self.root.after(120, self.e_out))
+        self.root.bind("<Button-1>", self.root_click, add="+")
         self.entry.bind("<KeyRelease>", self.e_key)
         self.entry.bind("<Down>", lambda e: self.move_sel(1))
         self.entry.bind("<Up>", lambda e: self.move_sel(-1))
@@ -2501,30 +2653,27 @@ class MainGui:
         self.hist.pack(fill="x", pady=(S(6), 0))
 
         # その他設定
-        mc = self.card(left, fill="x", pady=(S(10), 0))
+        mc = self.card(left, fill="x", pady=(S(4), 0))
         mi = tk.Frame(mc, bg=GCARD)
-        mi.pack(fill="x", padx=S(14), pady=S(10))
-        tk.Label(mi, text="その他設定", bg=GCARD, fg="#111", font=self.font(11, True)).pack(anchor="w")
-        row = tk.Frame(mi, bg=GCARD)
+        mi.pack(fill="x", padx=S(10), pady=S(6))
+        tk.Label(mi, text="その他設定", bg=GCARD, fg="#111", font=self.font(13, True)).pack(anchor="w")
+        row = Flow(mi, GCARD, gap=S(8))
         row.pack(fill="x", pady=(S(8), 0))
         self.b_item = self.btn(row, "宝箱アイテム OFF", self.toggle_item, "off", w=S(150), h=30, size=9)
-        self.b_item.pack(side="left", padx=(0, S(6)))
         self.b_au = self.btn(row, "自動更新 ON", self.toggle_au, "off", w=S(120), h=30, size=9)
-        self.b_au.pack(side="left", padx=(0, S(6)))
         self.b_kz = self.btn(row, "絆メーター確認 OFF", self.toggle_kz, "off", w=S(170), h=30, size=9)
-        self.b_kz.pack(side="left")
-        rot = tk.Frame(mi, bg=GCARD)
-        rot.pack(anchor="w", pady=(S(8), 0))
-        tk.Label(rot, text="ホスト交代", bg=GCARD, fg="#555", font=self.font(9, True)).pack(side="left", padx=(0, S(6)))
+        rot = tk.Frame(row, bg=GCARD)
+        tk.Label(rot, text="ホスト交代", bg=GCARD, fg="#555", font=self.font(9, True)).pack(side="left", padx=(S(8), S(6)))
         self.btn(rot, "−", lambda: self.rot(-1), "gray", w=S(30), h=28, size=11).pack(side="left")
         self.rot_n = tk.Label(rot, text="0", bg=GCARD, fg="#111", font=self.font(11, True), width=3)
         self.rot_n.pack(side="left")
         self.btn(rot, "＋", lambda: self.rot(1), "gray", w=S(30), h=28, size=11).pack(side="left")
-        self.rot_u = tk.Label(rot, text="交代なし", bg=GCARD, fg="#777", font=self.font(9))
+        self.rot_u = tk.Label(rot, text="交代なし", bg=GCARD, fg="#777", font=self.font(9), width=7, anchor="w")
         self.rot_u.pack(side="left", padx=(S(6), 0))
+        row.set_items([self.b_item, self.b_au, self.b_kz, rot])
 
         # 各台
-        tk.Frame(left, bg=GBG, height=S(10)).pack()
+        tk.Frame(left, bg=GBG, height=S(2)).pack()
         self.rows = []
         for i in range(3):
             self.rows.append(self.inst_row(left, i, other=False))
@@ -2533,7 +2682,7 @@ class MainGui:
         lc = self.card(right, stretch=True, fill="both", expand=True)
         lh = tk.Frame(lc, bg=GCARD)
         lh.pack(fill="x", padx=S(14), pady=(S(12), S(4)))
-        tk.Label(lh, text="ログ", bg=GCARD, fg="#111", font=self.font(11, True)).pack(side="left")
+        tk.Label(lh, text="ログ", bg=GCARD, fg="#111", font=self.font(13, True)).pack(side="left")
         wrap = tk.Frame(lc, bg=GCARD)
         wrap.pack(fill="both", expand=True, padx=S(8), pady=(0, S(8)))
         sb = tk.Scrollbar(wrap)
@@ -2545,23 +2694,23 @@ class MainGui:
 
     def inst_row(self, parent, i, other):
         S = self.S
-        c = self.card(parent, fill="x", pady=(0, S(8)))
+        c = self.card(parent, fill="x", pady=(0, S(2)))
         f = tk.Frame(c, bg=GCARD)
-        f.pack(fill="x", padx=S(12), pady=S(9))
+        f.pack(fill="x", padx=S(10), pady=S(4))
         badge = MiniBtn(f, str(i + 1), None, S(32), S(32), MC["inst"][i], MC["inst"][i], "#ffffff",
                         self.font(12, True), bg=GCARD, radius=S(16))
         badge.pack(side="left")
         d = {"card": c, "badge": badge}
         cmd = (lambda: self.qo_row(i)) if other else (lambda: self.run_row(i))
-        d["run"] = self.btn(f, "開始", cmd, "dark", w=S(90), h=34, size=11)
+        d["run"] = self.btn(f, "開始", cmd, "dark", w=S(96), h=38, size=11)
         d["run"].pack(side="right")
         if not other:
-            d["seg"] = Seg(f, [ROLE_HOST, ROLE_GUEST, "停止"], (lambda role, ii=i: self.set_role(ii, role)), S(70), S(34),
+            d["seg"] = Seg(f, [ROLE_HOST, ROLE_GUEST, "停止"], (lambda role, ii=i: self.set_role(ii, role)), S(74), S(36),
                            self.font(9, True), GCARD)
             d["seg"].pack(side="left", padx=(S(12), 0))
         mid = tk.Frame(f, bg=GCARD)
         mid.pack(side="left", padx=S(12), fill="x", expand=True)
-        d["st"] = tk.Label(mid, text="待機中", bg=GCARD, fg="#222", font=self.font(10, True), anchor="w")
+        d["st"] = tk.Label(mid, text="待機中", bg=GCARD, fg="#222", font=self.font(11, True), anchor="w")
         d["st"].pack(side="left")
         d["lap"] = tk.Label(mid, text="", bg=GCARD, fg="#888", font=self.font(9), anchor="w")
         d["lap"].pack(side="left", padx=(S(10), 0))
@@ -2576,7 +2725,7 @@ class MainGui:
         ci.pack(fill="x", padx=S(14), pady=S(12))
         t = tk.Frame(ci, bg=GCARD)
         t.pack(fill="x")
-        tk.Label(t, text="周回機能", bg=GCARD, fg="#111", font=self.font(11, True)).pack(side="left")
+        tk.Label(t, text="周回機能", bg=GCARD, fg="#111", font=self.font(13, True)).pack(side="left")
         tk.Label(t, text="ONにできるのは1つだけ", bg=GCARD, fg="#888", font=self.font(9)).pack(side="left", padx=S(10))
         self.qo_flow = Flow(ci, GCARD)
         self.qo_flow.pack(fill="x", pady=(S(8), 0))
@@ -2715,34 +2864,32 @@ class MainGui:
 
     def suggest(self):
         S = self.S
-        self.sugg = self.candidates()
-        if len(self.sugg) > 60:                       # 多すぎると重いので、絞り込んでもらう
-            extra = len(self.sugg) - 60
-            self.sugg = self.sugg[:60]
-        else:
-            extra = 0
-        self.sel = 0 if self.sugg else -1
+        cands = self.candidates()
+        extra = max(0, len(cands) - 60)
+        self.sugg = cands[:60]                         # 多すぎると重いので、絞り込んでもらう
         if not self.sugg:
             self.close_pop()
             return
-        self.rowh = S(34)
+        self.rowh = S(36)
+        self.root.update_idletasks()
+        rx = self.entry.winfo_rootx() - self.root.winfo_rootx()
+        ry = self.entry.winfo_rooty() - self.root.winfo_rooty() + self.entry.winfo_height() + S(2)
+        ew = self.entry.winfo_width()
+        bottom_limit = self.root.winfo_height() - S(84)           # 下の操作バーにかぶらない
+        pad = S(16) // 3 + 1 + 5
+        fit = max(3, int((bottom_limit - ry - 2 * pad) // self.rowh))
+        rows = min(10, len(self.sugg) + (1 if extra else 0), fit)
+        height = rows * self.rowh + 2 * pad
         if self.pop is None:
-            p = self.pop = tk.Toplevel(self.root)
-            p.overrideredirect(True)
-            try:
-                p.attributes("-topmost", True)
-            except Exception:
-                pass
-            p.configure(bg=GLINE)
-            self.pop_hover = False
-            p.bind("<Enter>", lambda e: setattr(self, "pop_hover", True))
-            p.bind("<Leave>", lambda e: setattr(self, "pop_hover", False))
-            self.pcv = tk.Canvas(p, bg="#ffffff", highlightthickness=0, bd=0)
-            self.pcv.pack(fill="both", expand=True, padx=1, pady=1)
+            self.pop = RCard(self.root, "#ffffff", radius=S(16), stretch=True)
+            self.pcv = tk.Canvas(self.pop.inner, bg="#ffffff", highlightthickness=0, bd=0)
+            self.pcv.pack(fill="both", expand=True)
             self.pin = tk.Frame(self.pcv, bg="#ffffff")
             self.pwin = self.pcv.create_window(0, 0, window=self.pin, anchor="nw")
             self.pcv.bind("<Configure>", lambda e: self.pcv.itemconfigure(self.pwin, width=e.width))
             self.pcv.bind("<MouseWheel>", self.pop_wheel)
+        self.pop.place(x=rx - pad + S(4), y=ry, width=ew + 2 * pad - S(8), height=height)
+        tk.Misc.lift(self.pop)
         for w in self.pin.winfo_children():
             w.destroy()
         self.prow = []
@@ -2754,17 +2901,17 @@ class MainGui:
                 ic = tk.Label(row, text="✎", bg="#ffffff", fg="#666", font=self.font(11), width=3)
                 nm = "「%s」でそのまま検索" % q["monster"]
             else:
-                im = attr_img(q.get("attr"), S(22)) if q.get("attr") else None
-                ic = tk.Label(row, image=im, bg="#ffffff", width=S(30)) if im is not None else tk.Label(row, text="★" if q.get("hist") else "", bg="#ffffff", fg="#999", width=3)
+                im = attr_img(q.get("attr"), S(24)) if q.get("attr") else None
+                ic = tk.Label(row, image=im, bg="#ffffff", width=S(32)) if im is not None else tk.Label(row, text="★" if q.get("hist") else "", bg="#ffffff", fg="#999", width=3)
                 if im is not None:
                     ic.image = im
                 nm = q["monster"]
             ic.pack(side="left", padx=(S(8), S(2)))
-            lab = tk.Label(row, text=nm, bg="#ffffff", fg="#111", font=self.font(10), anchor="w")
+            lab = tk.Label(row, text=nm, bg="#ffffff", fg="#111", font=self.font(11), anchor="w")
             lab.pack(side="left", fill="x", expand=True)
             parts = [row, ic, lab]
             if q.get("diff") and not q.get("free"):
-                bd = tk.Label(row, text=q["diff"], bg="#ececec", fg="#444", font=self.font(8, True), padx=8)
+                bd = tk.Label(row, text=q["diff"], bg="#ececec", fg="#444", font=self.font(9, True), padx=8)
                 bd.pack(side="right", padx=S(10))
                 parts.append(bd)
             for w in parts:
@@ -2773,15 +2920,12 @@ class MainGui:
                 w.bind("<MouseWheel>", self.pop_wheel)
             self.prow.append(parts)
         if extra:
-            tk.Label(self.pin, text="…ほか %d件(絞り込んでください)" % extra, bg="#ffffff", fg="#888", font=self.font(9), pady=6).pack(fill="x")
+            tk.Label(self.pin, text="…ほか %d件(絞り込んでください)" % extra, bg="#ffffff", fg="#888", font=self.font(9),
+                     height=2).pack(fill="x")
         self.root.update_idletasks()
-        vis = min(10, len(self.sugg)) * self.rowh + (S(26) if extra and len(self.sugg) <= 10 else 0)
         self.pcv.configure(scrollregion=(0, 0, 10, self.pin.winfo_reqheight()))
         self.pcv.yview_moveto(0)
-        x = self.entry.winfo_rootx()
-        y = self.entry.winfo_rooty() + self.entry.winfo_height() + S(2)
-        self.pop.geometry("%dx%d+%d+%d" % (self.entry.winfo_width(), vis + 2, x, y))
-        self.pop.lift()
+        self.sel = -1
         self.set_sel(0, False)
 
     def set_sel(self, k, scroll=True):
@@ -2791,17 +2935,15 @@ class MainGui:
         self.sel = k
         for idx, on in ((old, False), (k, True)):
             if 0 <= idx < len(self.prow):
-                for w in self.prow[idx]:
+                parts = self.prow[idx]
+                for w in parts:
                     try:
                         w.configure(bg="#111111" if on else "#ffffff")
-                        if isinstance(w, tk.Label) and w.cget("text"):
-                            if w.cget("bg") == "#111111" or on:
-                                pass
                     except Exception:
                         pass
-                self.prow[idx][2].configure(fg="#ffffff" if on else "#111111")
-                if len(self.prow[idx]) > 3:
-                    self.prow[idx][3].configure(fg="#dddddd" if on else "#444444")
+                parts[2].configure(fg="#ffffff" if on else "#111111")
+                if len(parts) > 3:
+                    parts[3].configure(bg="#3a3a3a" if on else "#ececec", fg="#eeeeee" if on else "#444444")
         if scroll:
             tot = max(1, self.pin.winfo_reqheight())
             top, bot = self.pcv.yview()
@@ -2821,7 +2963,6 @@ class MainGui:
             except Exception:
                 pass
             self.pop = None
-        self.pop_hover = False
         self.sugg, self.sel, self.prow = [], -1, []
 
     def move_sel(self, d):
@@ -2838,6 +2979,19 @@ class MainGui:
             return
         self.pick(q["monster"], q.get("attr", ""), q.get("diff", ""))
 
+    def root_click(self, e):
+        """候補の外をクリックしたら、候補を閉じる"""
+        if self.pop is None:
+            return
+        w = e.widget
+        while w is not None:
+            if w is self.pop or w is self.entry:
+                return
+            w = getattr(w, "master", None)
+        self.close_pop()
+        self.body.focus_set()
+        self.e_out()
+
     def e_in(self, e=None):
         if self.entry.get() == self.ph:
             self.entry.delete(0, "end")
@@ -2846,8 +3000,6 @@ class MainGui:
 
     def e_out(self):
         try:
-            if getattr(self, "pop_hover", False):
-                return
             if self.root.focus_get() is not self.entry:
                 self.close_pop()
                 self.entry.delete(0, "end")
