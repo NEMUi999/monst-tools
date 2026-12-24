@@ -71,7 +71,7 @@ GW_URL = "https://xn--eckwa2aa3a9c8j8bve9d.gamewith.jp/article/show/36025"  # Ga
 
 WEB_PORT = 8767                                          # スマホ操作/画面用のポート(固定)
 DEFAULT_ADB = r"C:\LDPlayer\LDPlayer9\adb.exe"
-APP_VERSION = "6.1"
+APP_VERSION = "6.2"
 
 REF_W, REF_H = 432, 768  # 画像認識・座標の基準解像度(スクショと同じ)
 
@@ -4019,11 +4019,18 @@ class Controller:
             pass
 
     def _handoff_loop(self):
+        n = 0
         while not self.quit_ev.is_set():
             try:
+                if n % 2 == 0:       # 生きている合図(入れ替えツールが「応答があるか」を調べられるように)
+                    self._hand_write("alive.json", {"time": time.time(), "ver": APP_VERSION})
+                n += 1
                 self._handoff_poll()
-            except Exception:
-                pass
+            except Exception as e:
+                try:
+                    self.log("全体", "入れ替え連携でエラー: %r" % (e,))
+                except Exception:
+                    pass
             self.quit_ev.wait(1.0)
 
     def _handoff_poll(self):
@@ -4043,6 +4050,15 @@ class Controller:
 
     def _swap_stop(self, j):
         sid = str(j.get("id", ""))
+        try:
+            self._swap_stop2(j, sid)
+        except Exception as e:
+            self.log("全体", "停止処理でエラー: %r" % (e,))
+        finally:                                   # どんな場合でも返事は必ず返す(入れ替えツールが待ち続けないように)
+            if not os.path.exists(self._hand_path("stopped.json")):
+                self._hand_write("stopped.json", {"id": sid})
+
+    def _swap_stop2(self, j, sid):
         with self.lock:
             idxs = [i for i in range(3) if self.running(i)]
             if not self.cfg.get("kizuna_on") or self.swap_ctx or not idxs:

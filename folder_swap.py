@@ -33,7 +33,7 @@ from urllib.parse import parse_qs, urlsplit
 # exeは「ランチャー」版(.pyを読み込んで動くもの)のときだけ、.pyを自分で置き換えられる。
 UPDATE_BASE = "https://raw.githubusercontent.com/NEMUi999/monst-tools/main/"
 UPDATE_NAME = "folder_swap"
-FS_VERSION = "7.4"
+FS_VERSION = "7.5"
 
 
 def _vkey(v):
@@ -1314,10 +1314,23 @@ class KizunaFlow:
         if time.time() - self.t0 > self.STOP_WAIT:
             self._rm("command.json")
             self.active = False
-            self.say("周回ツールが止まらなかったため、入れ替えを見送りました", "error")
-            self.notify("⚠ 3台ともMAXでしたが、周回ツールが止まらなかったため入れ替えを見送りました")
+            why = self._why_no_reply()
+            self.say("周回ツールが止まらなかったため、入れ替えを見送りました（%s）" % why, "error")
+            self.notify("⚠ 3台ともMAXでしたが、入れ替えを見送りました（%s）" % why)
             return
         self.schedule(500, self._poll_stopped)
+
+    def _why_no_reply(self):
+        """周回ツールが返事をしなかった理由の見当を付ける"""
+        try:
+            with open(self._p("alive.json"), encoding="utf-8") as fh:
+                a = json.load(fh)
+            age = time.time() - float(a.get("time", 0))
+            if age > 15:
+                return "周回ツールの応答が%d秒前で止まっています。固まっている可能性があります(v%s)" % (int(age), a.get("ver", "?"))
+            return "周回ツールは動いていますが、停止の返事がありませんでした(v%s)" % a.get("ver", "?")
+        except Exception:
+            return "周回ツールからの応答の形跡がありません。起動していないか、バージョンが古い可能性があります"
 
     def _try_swap(self, tries):
         if not self.active:
