@@ -33,7 +33,7 @@ from urllib.parse import parse_qs, urlsplit
 # exeは「ランチャー」版(.pyを読み込んで動くもの)のときだけ、.pyを自分で置き換えられる。
 UPDATE_BASE = "https://raw.githubusercontent.com/NEMUi999/monst-tools/main/"
 UPDATE_NAME = "folder_swap"
-FS_VERSION = "7.2"
+FS_VERSION = "7.3"
 
 
 def _vkey(v):
@@ -1686,7 +1686,7 @@ def load_config(data=None):
 
     st = {"adb": "", "pkg": DEFAULT_PKG, "files": DEFAULT_FILES, "exclude": DEFAULT_EXCLUDE, "include": "",
           "launch": True, "backup_dir": "", "writeback": True, "shot": True, "shot_wait": "20",
-          "ldconsole": "", "account_files": [], "remote_token": "", "discord_url": "", "kz_notice": ""}
+          "ldconsole": "", "account_files": [], "remote_token": "", "discord_url": "", "kz_notice": "", "auto_update": True}
     st.update({k: v for k, v in (data.get("settings") or {}).items() if k in st})
     if not isinstance(st["account_files"], list):
         st["account_files"] = []
@@ -2287,12 +2287,33 @@ def main():
     tk.Label(header, text="データ入れ替え", bg=BG, fg=TEXT, font=F(15, True)).pack(anchor="w")
     tk.Label(header, text="LDPlayer 3台のデータをまとめて入れ替え", bg=BG, fg=SUB,
              font=F(8)).pack(anchor="w", pady=(S(1), 0))
-    upd_lbl = tk.Label(header, text="v" + FS_VERSION, bg=BG, fg=SUB, font=F(8), cursor="hand2")
-    upd_lbl.place(relx=1.0, rely=0.0, anchor="ne")
     upd_st = {"info": None, "busy": False}
+    upd_box = tk.Frame(header, bg=BG)
+    upd_box.place(relx=1.0, rely=0.0, anchor="ne")
+    upd_btn = RoundButton(upd_box, "v" + FS_VERSION, lambda: upd_click(), height=22, width=118,
+                          color=GRAY_BTN, hover=GRAY_BTN_HOVER, fg=TEXT, font=F(8, True))
+    upd_btn.pack(anchor="e")
+    au_btn = RoundButton(upd_box, "", lambda: au_toggle(), height=22, width=118, color=GRAY_BTN,
+                         hover=GRAY_BTN_HOVER, fg=TEXT, font=F(8, True))
+    au_btn.pack(anchor="e", pady=(S(3), 0))
 
-    def upd_set(text, color=SUB):
-        upd_lbl.config(text=text, fg=color)
+    def au_draw():
+        on = bool(cfg["settings"].get("auto_update", True))
+        au_btn.config_button(text="自動更新 " + ("ON" if on else "OFF"))
+        au_btn.color, au_btn.hover_color, au_btn.fg = (ACCENT, ACCENT_HOVER, "#ffffff") if on else (GRAY_BTN, GRAY_BTN_HOVER, TEXT)
+        au_btn.redraw()
+
+    def au_toggle():
+        cfg["settings"]["auto_update"] = not cfg["settings"].get("auto_update", True)
+        save_config(cfg)
+        au_draw()
+    au_draw()
+
+    def upd_set(text, new=False, err=False):
+        upd_btn.config_button(text=text)
+        upd_btn.color, upd_btn.hover_color, upd_btn.fg = (
+            (ACCENT, ACCENT_HOVER, "#ffffff") if new else (GRAY_BTN, GRAY_BTN_HOVER, "#c0392b" if err else TEXT))
+        upd_btn.redraw()
 
     def upd_check_bg(auto=False):
         if upd_st["busy"]:
@@ -2307,13 +2328,15 @@ def main():
                 upd_st["busy"] = False
                 upd_st["info"] = r
                 if not r.get("ok"):
-                    upd_set("v" + FS_VERSION + "（更新を確認できません）")
+                    upd_set("v" + FS_VERSION, err=True)
                 elif r.get("new"):
-                    upd_set("⬆ 更新あり v" + r["latest"], ACCENT)
-                    if auto and r.get("can"):
+                    upd_set("⬆ 更新あり v" + r["latest"], new=True)
+                    # 自動更新ON・何も実行中でない・更新直後でない → そのまま更新して再起動
+                    if (auto and r.get("can") and cfg["settings"].get("auto_update", True)
+                            and not state["busy"] and not os.environ.get("MONST_JUST_UPDATED")):
                         upd_apply_bg()
                 else:
-                    upd_set("v" + FS_VERSION + "（最新）")
+                    upd_set("v" + FS_VERSION)
             jobs.put((fin, None))
         threading.Thread(target=work, daemon=True).start()
 
@@ -2322,7 +2345,7 @@ def main():
         if upd_st["busy"]:
             return
         upd_st["busy"] = True
-        upd_set("更新中…", ACCENT)
+        upd_set("更新中…", new=True)
 
         def work():
             r = upd_apply(UPDATE_NAME, r0)
@@ -2330,28 +2353,33 @@ def main():
             def fin(_x):
                 upd_st["busy"] = False
                 if r.get("ok"):
-                    upd_set("再起動します…", ACCENT)
+                    upd_set("再起動します…", new=True)
                     try:
                         upd_restart()
                     except Exception:
-                        upd_set("更新しました。開き直してください", ACCENT)
+                        upd_set("開き直してください", new=True)
                         return
                     root.after(300, lambda: os._exit(0))
                 else:
-                    upd_set(r.get("msg", "更新できませんでした"), "#c0392b")
+                    upd_set("更新できません", err=True)
+                    set_status(r.get("msg", "更新できませんでした"), "error")
             jobs.put((fin, None))
         threading.Thread(target=work, daemon=True).start()
 
-    def upd_click(_e=None):
+    def upd_click():
         i = upd_st["info"]
         if i and i.get("ok") and i.get("new"):
             if not i.get("can"):
-                upd_set("このexeは自動更新に未対応です", "#c0392b")
+                set_status("このexeは自動更新に対応していません（ランチャー版にしてください）", "error")
                 return
-            upd_apply_bg()
+            if state["busy"]:
+                set_status("実行中の処理が終わってから更新してください", "error")
+                return
+            from tkinter import messagebox
+            if messagebox.askyesno("更新", "v%s に更新して、再起動します。\nよろしいですか？" % i["latest"], parent=root):
+                upd_apply_bg()
         else:
             upd_check_bg()
-    upd_lbl.bind("<Button-1>", upd_click)
     btn_row = tk.Frame(root, bg=BG)
     btn_row.pack(fill="x", padx=S(18), pady=(S(10), 0))
     RoundButton(btn_row, "⚙ 設定", lambda: open_settings(), height=28, width=62, color=GRAY_BTN,
@@ -4322,7 +4350,15 @@ def main():
         root.after(30000, daily_tick)
 
     root.after(5000, daily_tick)
-    root.after(4000, lambda: upd_check_bg(auto=not os.environ.get("MONST_JUST_UPDATED")))
+    def upd_first():
+        upd_check_bg(auto=True)
+        os.environ.pop("MONST_JUST_UPDATED", None)     # 更新直後の1回だけ自動更新を見送る
+    root.after(4000, upd_first)
+
+    def upd_loop():                     # 4時間ごとに確認(つけっぱなしでも新しい版に気づける)
+        upd_check_bg(auto=True)
+        root.after(4 * 3600 * 1000, upd_loop)
+    root.after(4 * 3600 * 1000, upd_loop)
 
     root.mainloop()
 
