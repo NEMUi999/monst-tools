@@ -71,7 +71,7 @@ GW_URL = "https://xn--eckwa2aa3a9c8j8bve9d.gamewith.jp/article/show/36025"  # Ga
 
 WEB_PORT = 8767                                          # スマホ操作/画面用のポート(固定)
 DEFAULT_ADB = r"C:\LDPlayer\LDPlayer9\adb.exe"
-APP_VERSION = "5.7"
+APP_VERSION = "5.8"
 
 REF_W, REF_H = 432, 768  # 画像認識・座標の基準解像度(スクショと同じ)
 
@@ -2050,6 +2050,16 @@ def upd_restart():
     subprocess.Popen(cmd, env=env, creationflags=flags, close_fds=True)
 
 
+# ---------------------------------------------------------------- 属性アイコン(PNG)
+ATTR_PNG = {
+ "火": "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",
+ "水": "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",
+ "木": "iVBORw0KGgoAAAANSUhEUgAAAGAAAABgCAYAAADimHc4AAAABmJLR0QA/wD/AP+gvaeTAAANgklEQVR4nO2deXRU9RXHv/fNTCYzk43EQJIJSzIJiSi1KKAsWkODqCiiouJR0dZ67GIXj3WpSxGtB63a9tjWnVoEF7SlEgtVCaTUlU0BGwxxJolkJkD2ZJZkknnv9o8sZZIQZt6892aS8DmHQzLzfvfe3Pve7/3e/d3f7xFiFEezIxlGw1SJqYCICgmYysBEAJbef+N6/wcAL4CW3v+9BNQyUMnMFQLxIfi7K22ptrYo/0lDQtE2oI9yrk+I93afJwkoJuZiADMACAqqqAJQyoTSuC6xdHLK5BYFZcsmqgGobqlOEeMM14L5RhDNBaDTSLVITB8zSet1XYG3c8bltGqkdxCaB4CZhSqf6xJmrABhCYB4rW0YQCcYJUS8Ntec/R4RSVoq1ywAzCzYfXWLCfwwgLO10hseVA7m39ZarK8XEQU00ai2gjJmfbbPeQuB7gNgU1ufQtgZ9LjTnLVW7UCoGgCH9/BMhu45gGeqqUctGNhPRD/JM1s/VkuHKgGobatN9euElSC+Q+GRTDRgENZD1P8yLzGjXmnhigfA7q1bypDWEJCqtOwo08SgW/Mt1k1KClUsAGXM+uyOut8Q8z3RHt6qCIPpj35L691n0BldSghUxFEVHUdz9FJgA4BZSsiLdRjYpRd01+WYMmsilRVxAHputMIWAOmRyhpJMNAMwmX55uxPI5ET0Q3S7nYuYBK2jzXno+fMTRUYW+2e2osjkSM7AA5f7VUQsAWMxEgMGMkwYAHRJofPdb1cGbK6IIfPdT0zrx8FQ0ylkEB0Q57Z+ma4DcMOgMPj/C4TNgMwhtt2lNPNLF2enzDp/XAahRUAh/fwLIawHUBC2OaNDXxMKA7nxhxyAHqHmrsAnCbbvLFBg07QzQ51iBpSH76H9xj0UuC1U84PiXRREt8q5/K4UA4OKQAp3ownAcyJ2LSxw6x4b/LqUA48aRfk8DovY6BkFKcX1IIB4ao8S9Y7wx00rFO/dh9JhyBWjMLEmlY0iaJQWJCU1XiiA4bvggTxiVPOj4g0nY6H7YpOeAXYfa55YP7wVNcTMRIT5p9oaDrkFVDGrGfmP59yviIIxHihjFk/5JdDfTjR5/weAWepbtrYYfokX92Kob4YFABm1oHpbk3MGkMw+P6hroJBAajyOpeDkK+ZZTGCX+xGfUcrApJqZUG2SR111wz8MKiPZ2Zy+FwHAJyplhXRwt3dgZr2o6hxH0Wtux7feOrh8jah1e9BW5cXfrEbAPDWogcxJTFDJSv4oM2cPf344q+gS6LK57p0tDj/mK8Fnzc68GWTA/saHahqPwKJ+aTtGCc/Rj40zeFzLgLwr75PBvZJN6uoXXWO+Jqxw3UA21yf40BjtcrOlAnTiiED4Gh2JDNwWdQMk0m3JKLUuRdv2XegvPmbiOVJaseMsLS6pTqlryC4PwBsNC4HYFJZvWK0dfmwsepDvG3fgcbO9mibEw7xgbi4qwGsQVAXxHwDKPafu0QWUVL9GZ4vfxctfo/i8hP06hdrE/GNQQFwNDuSuac+P6bZWV+Bp7/4G2rcR1XTkRxnCeGoCGHM/7qpKSk/La1dDwCSMf47BNZqcUTYdIkBvHRwM9ZVloY0kpGLUWdAvD6keZRI0QvxHecD2NzTBTEXxWrWp8Z9DA/ufAWVrU7VdaUYtZvqZkJRfwCIsEAzzWGwr9GBuz5+Hu7uDk30pcVrWOLEPT7X9w4/p2unOTQ+OlKO+3euQWdAkRrYkMhJzNRMF4CzKhoaEvUUH1fAHFsdUJlrPx7YuUbNvMyQ5CSplYIYEkFv7p4qiBIVaKn1ZHzVchgrd6/V3PkAkJuUpak+YrFAIELMBMDlacIvPnpO027neGzJmnZBkAgFAiE2AtAtibj30xfR4ndHRX+WJQ2ZZm2nv4mpQGDAqqnWE/DywS2obHPJanvL1EX45Ipn8M5Fj8i+kc4eH4XzkJAtAJSkveZgDrXWYl3lVlltfzLtCjx93g9RkDwR52dMx+/n/EiWnFnRCACQKAAc1UJbBuOxvW/IuuneVrgYq2YGZ9DldCM6EjBrgvYBIHCiwIjuAosy5z5UtBwOu90tUxdh9exbQQNG0M8eLAlb1tyMaUiJ0/48ZFCiQFEsNRdZwgvlW8Jut9xWhCfPvX2Q81fvewNrKz8IW96SnKiVvSZGdYXLducXqHYfCavN0inz8MzcOyAMSJ3/qfwdPHXgrbBtSDUmYV5G9BIBAgPKJ9VDZFN1eAsML588By+cfyd0FHzePHewBCv3rpVlw9LcudALUTsP3QIBURl413mbsKfhUMjHXzrxXLx0/l3QU3DW/MWvNuPBPa/IsiHRYML1+dHLQxLYLQAUlSvgnzWfhZzbX5A1Ay9fcBcMQrDz19tLcf/uNbJtuKmgGMlxZtntI4VBbgHgqEyo7qg7ENJxF2aehfVFv4JRZwj6/HX7Ntz56bOyKx/S4hNxXd6FstoqiFsgQN7jZwQ0dbphb6s76XFzxk/DuqL7Bjl/g6MMP//0zxHNjt0zYzlM+igv9GQ4BQZC74gVYuexgyc9c2enF2JD8UMwD5gkL/nmE/zsk8icf/mUOSiyRr/2mIkPCczaB2B3feWw389Mn4q3i38NywDnbz78GW77z+8QYFG27kxzKu4862rZ7ZVEYBwSdAJrHoCvh5nf/VZqLjZ89yEkGIJLlLa5vsBtH0bmfIvehKfm3Y4EQ7T3CeyBSXdIEDvMFT0LyrRBZAnfeIbeeOrMcVPw94UPD0oLlNXtw03/Xt1fQCsHvSDgibm3Ij85JpK/ACAFfIZKIT8trR3Al1pprfM0DenIaeMmY+NFq5BqDE5N7TiyHzeWRe78VbNuxuzxhbJlqMD+wvR0twAAzNiuldYaz+CiKltSFv5WvBJpxuDM+M76CtxU9jg6RfkzZBa9Cb+f/2MsnHiObBmqQLwN/Qs0iMq00tvcGfzgnZuUiZKLHsUE07igz3c3HMK12x6BN9ApW1e6KQUvFP0C58bWmQ8AIEYZ+koTBX/nDjYaRS22Dm7p8vb/nG1Jx8aFq5AxIId/oLkKy7f9Bp4I6oEWZM/AfWdfF5U0cwgEpE7zR+gLgC3V1ubwuD5m4gvU1tzu7wmA1XIaShY9iomW4M22vmyuxlVbV6K1S16GJMEQj59OvxJX5s5TxF5VIHzYe+89rjyd+DUA6gegy4tMcxo2XfQoJidMCPquvKUGV21dKavqOV4fh2W5F2BFYXGsnvX9ENP6vp/7A0B+/wY2Gv+g9hoBsz4eGxc+jJwB67Ds7S4sK12F5jCrIkx6IxZPPhffL1yE00zJClurCp1CV9fGvl+CZjXsHucGEK5VS7OOBBgkA6yW4F1vqtqP4LL3H8CxjtC39C8cNwlX5szDoknnDEpXxDSMN/MSsvv3mAtaI0bEaxmkWgAyjGmIF4LLv6vdR7Hkg4dO6vwkgxnnjM/HrPGFOG/C6chOGKFbFxG/GvTr8b+ouUxVTzpMNgV3O4c99bj8/Qfh9Db0GkNIjrMgxWjB5MQMTEmaAFtyFnKTMmFLyhw0EzbyGLxMdVBRrsNTewPT/28SSkEAJpky+me0OsQufNbwX/hEP0wGI5LjLEiOswyaaB9VEF0/cGfFQX8tM+scXtdXaqyWN5AeKYZEAIyWbndEibURiN1mthYSUdAfPeiaJiKRiZ5Qw4JuDqChqwUNXa1jzfkA47GBzseJtqNhZl2Vz7WHgW9rYtzo53Ob2Tp7qAAMeVcjIpGIbwegfZH+6ENiwh1DOR/DbVmWa564i8F/VdW0MQGtGW4j12HHdZKouxdAkyp2jQ0au0X+1XAHDBuAgqSsRurZwCMGd72IeZhBPzg9KXvYE/ikTzY2S/ZmYvxBUdPGAsRPh/K+mZAeLVssR+8FENGbIsYSDOzym9ofCOXYkB87qzuOTBElcddYfFtGmNSTIMyymbJCWvQQcnIlx5RZQ5AuBUWnmHdEQHAzhEtCdT7CfQOGzTJpD0QsBeCXZeDoposlYVm+JevzcBqFnV7MS8zeDqJbTj2kBSGBaEV+QlbYy3Nk5XfzzNY3ifgaAPJLFkYPXb3vj9kgp3FEuV+727kAAv8jFpa6RgkPs7Qs3PfGHE/EyXe7t+4cQNoCYHykskYYxwBhcZ4la28kQiKeYsqzZO0F0UwAn0QqawSxOyDo50TqfCj1HrA8s7W21mz9DoNXjfKbM4PpGb+5bX6hKaNaCYGKz/997XUtIfBfAKQpLTvKNDLo+/kW67tKClV8ljvfYi0xdIv5YHpmlFwNDMI6lnTTlHY+1H5BQ+8N+rmR+ppbAvZxzyvNVbu/qV6C0DO9WXczM983YrbFZ1QCWG2zWNedaCZLKTSrAWFmwe6rW0zghwGcrZXeMPkvGE/WWqyvFxEFtFCoeRFOT/GX82Iw3QzCkhjYr7oDjE0gftVmzn6PiDSdfIpqFZSj2ZEsGeOXEfGNYMwfYjt9tQiA8BExrYO/8++2VFubRnoHETNlaPv5qCXBK86RBBQTczGAGQqP0qoAlDKhVO/v3tq3fXy0iZkADKSioSHRYO4oANNUJioEowCE7N5X6SYwkNK31xEDHgJa0bPziweMWhAqibmCSXco4DNUFqanx+Q8xv8Av/fByDw6Y9cAAAAASUVORK5CYII=",
+ "光": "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",
+ "闇": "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",
+}
+
+
 # ---------------------------------------------------------------- PC用の通常画面(tkinter)
 # スマホ用のWeb画面(ui.html)とは別物。PCではこの画面を使う(Edgeは使わない)。
 # 操作はControllerのメソッドを直接呼ぶ。時間がかかるものは別スレッドで実行して、結果だけ画面に戻す。
@@ -2082,6 +2092,129 @@ def app_icon_path(name):
         if p and os.path.isfile(p):
             return p
     return ""
+
+
+def attr_img(attr, px):
+    """属性アイコン(丸い色つき)を、指定の大きさの画像にして返す。無ければNone"""
+    key = ("attr", attr, px)
+    if key in _IMG:
+        return _IMG[key]
+    photo = None
+    try:
+        import base64 as _b64
+        raw = np.frombuffer(_b64.b64decode(ATTR_PNG[attr]), np.uint8)
+        im = cv2.imdecode(raw, cv2.IMREAD_UNCHANGED)
+        im = cv2.resize(im, (px, px), interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode(".png", im)
+        photo = tk.PhotoImage(data=_b64.b64encode(buf.tobytes()).decode("ascii"))
+    except Exception:
+        photo = None
+    _IMG[key] = photo
+    return photo
+
+
+class IconBtn(MiniBtn if NATIVE_MINI_OK else object):
+    """文字の左に小さな絵が付く丸いボタン"""
+
+    def __init__(self, parent, text, cmd, w, h, color, hover, fg, font, bg, border="", icon=None):
+        self.icon = icon
+        super().__init__(parent, text, cmd, w, h, color, hover, fg, font, bg=bg, border=border)
+
+    def draw(self):
+        self.delete("all")
+        col = self.hover if self._in else self.color
+        r = max(2, min(self.r, self.h // 2, self.w // 2))
+        img = rr_img(self.w, self.h, r, col, self.bgc, self.border, 2 if self.border else 0)
+        if img is not None:
+            self.create_image(0, 0, image=img, anchor="nw")
+        ic = getattr(self, "icon", None)
+        if ic is not None:
+            tw = tkfont.Font(font=self.font).measure(self.text)
+            gap = 6
+            x0 = (self.w - (ic.width() + gap + tw)) // 2
+            self.create_image(x0, self.h // 2, image=ic, anchor="w")
+            self.create_text(x0 + ic.width() + gap, self.h // 2, text=self.text, fill=self.fg, font=self.font, anchor="w")
+        else:
+            self.create_text(self.w // 2, self.h // 2, text=self.text, fill=self.fg, font=self.font)
+
+
+class RCard(tk.Canvas if NATIVE_MINI_OK else object):
+    """角丸の枠(中身は .inner に入れる)。中身の高さに合わせて伸びる"""
+
+    def __init__(self, parent, bg, fill=GCARD, border=GLINE, radius=18, stretch=False):
+        super().__init__(parent, bg=bg, highlightthickness=0, bd=0, height=20)
+        self.stretch = stretch
+        self.page_bg, self.fill, self.border, self.rad = bg, fill, border, radius
+        self.pad = max(6, radius // 2)
+        self.inner = tk.Frame(self, bg=fill)
+        self.win = self.create_window(self.pad, self.pad, window=self.inner, anchor="nw")
+        self._key = None
+        self._wh = (0, 0)
+        self.bind("<Configure>", self._cfg)
+        self.inner.bind("<Configure>", self._inner_cfg)
+
+    def _inner_cfg(self, e):
+        if self.stretch:
+            return
+        h = e.height + 2 * self.pad
+        if int(self.cget("height")) != h:
+            self.configure(height=h)
+
+    def _cfg(self, e):
+        self.itemconfigure(self.win, width=max(10, e.width - 2 * self.pad))
+        if self.stretch:
+            self.itemconfigure(self.win, height=max(10, e.height - 2 * self.pad))
+        if (e.width, e.height) != self._wh and e.width > 20 and e.height > 20:
+            self._wh = (e.width, e.height)
+            self._draw(e.width, e.height)
+
+    def _draw(self, w, h):
+        if self._key is not None:
+            _IMG.pop(self._key, None)
+        self._key = (w, h, self.rad, self.fill, self.page_bg, self.border, 1)
+        img = rr_img(w, h, self.rad, self.fill, self.page_bg, self.border, 1)
+        self.delete("bg")
+        if img is not None:
+            self.create_image(0, 0, image=img, anchor="nw", tags="bg")
+            self.tag_lower("bg")
+
+
+class Seg(tk.Canvas if NATIVE_MINI_OK else object):
+    """ひとつの長丸の中に並ぶ切り替えボタン(選んでいるものだけ黒い丸)"""
+
+    def __init__(self, parent, options, cmd, seg_w, h, font, bg):
+        self.options, self.cmd, self.font = options, cmd, font
+        self.sw, self.h, self.bgc = seg_w, h, bg
+        self.value, self.locked = None, False
+        super().__init__(parent, width=seg_w * len(options) + 4, height=h, bg=bg, highlightthickness=0, bd=0, cursor="hand2")
+        self.bind("<ButtonRelease-1>", self._click)
+        self.draw()
+
+    def set(self, value, locked=False):
+        if (value, locked) != (self.value, self.locked):
+            self.value, self.locked = value, locked
+            self.draw()
+
+    def _click(self, e):
+        i = (e.x - 2) // self.sw
+        if 0 <= i < len(self.options) and self.cmd:
+            self.cmd(self.options[i])
+
+    def draw(self):
+        self.delete("all")
+        W = self.sw * len(self.options) + 4
+        track = rr_img(W, self.h, self.h // 2, "#e4e4e4", self.bgc)
+        if track is not None:
+            self.create_image(0, 0, image=track, anchor="nw")
+        for i, o in enumerate(self.options):
+            x = 2 + i * self.sw
+            on = (o == self.value)
+            if on:
+                pill = rr_img(self.sw, self.h - 4, (self.h - 4) // 2, "#111111", "#e4e4e4")
+                if pill is not None:
+                    self.create_image(x, 2, image=pill, anchor="nw")
+            fg = "#ffffff" if on else ("#b5b5b5" if self.locked else "#444444")
+            self.create_text(x + self.sw // 2, self.h // 2, text=o, fill=fg, font=self.font)
 
 
 class Flow(tk.Frame if NATIVE_MINI_OK else object):
@@ -2138,18 +2271,20 @@ class MainGui:
     def font(self, size, bold=False):
         return (MINI_FONT, size, "bold") if bold else (MINI_FONT, size)
 
-    def btn(self, parent, text, cmd, kind="gray", w=None, h=30, size=10, bold=True):
+    def btn(self, parent, text, cmd, kind="gray", w=None, h=30, size=10, bold=True, icon=None):
         S = self.S
         col, hov, fg, bd = BTN[kind]
         f = self.font(size, bold)
         if w is None:
-            w = tkfont.Font(font=f).measure(text) + S(30)
+            w = tkfont.Font(font=f).measure(text) + S(30) + ((icon.width() + 6) if icon else 0)
+        if icon is not None:
+            return IconBtn(parent, text, cmd, w, S(h), col, hov, fg, f, bg=parent["bg"], border=bd, icon=icon)
         return MiniBtn(parent, text, cmd, w, S(h), col, hov, fg, f, bg=parent["bg"], border=bd)
 
-    def card(self, parent, **pk):
-        fr = tk.Frame(parent, bg=GCARD, highlightbackground=GLINE, highlightthickness=1)
-        fr.pack(**pk)
-        return fr
+    def card(self, parent, stretch=False, **pk):
+        rc = RCard(parent, parent["bg"], radius=self.S(18), stretch=stretch)
+        rc.pack(**pk)
+        return rc.inner
 
     def bg(self, fn, *a, cb=None):
         """時間のかかる処理は別スレッドで実行して、結果を画面スレッドに戻す"""
@@ -2377,9 +2512,9 @@ class MainGui:
         self.b_au = self.btn(row, "自動更新 ON", self.toggle_au, "off", w=S(120), h=30, size=9)
         self.b_au.pack(side="left", padx=(0, S(6)))
         self.b_kz = self.btn(row, "絆メーター確認 OFF", self.toggle_kz, "off", w=S(170), h=30, size=9)
-        self.b_kz.pack(side="left", padx=(0, S(10)))
-        rot = tk.Frame(row, bg=GCARD)
-        rot.pack(side="left")
+        self.b_kz.pack(side="left")
+        rot = tk.Frame(mi, bg=GCARD)
+        rot.pack(anchor="w", pady=(S(8), 0))
         tk.Label(rot, text="ホスト交代", bg=GCARD, fg="#555", font=self.font(9, True)).pack(side="left", padx=(0, S(6)))
         self.btn(rot, "−", lambda: self.rot(-1), "gray", w=S(30), h=28, size=11).pack(side="left")
         self.rot_n = tk.Label(rot, text="0", bg=GCARD, fg="#111", font=self.font(11, True), width=3)
@@ -2395,7 +2530,7 @@ class MainGui:
             self.rows.append(self.inst_row(left, i, other=False))
 
         # ログ
-        lc = self.card(right, fill="both", expand=True)
+        lc = self.card(right, stretch=True, fill="both", expand=True)
         lh = tk.Frame(lc, bg=GCARD)
         lh.pack(fill="x", padx=S(14), pady=(S(12), S(4)))
         tk.Label(lh, text="ログ", bg=GCARD, fg="#111", font=self.font(11, True)).pack(side="left")
@@ -2403,7 +2538,7 @@ class MainGui:
         wrap.pack(fill="both", expand=True, padx=S(8), pady=(0, S(8)))
         sb = tk.Scrollbar(wrap)
         sb.pack(side="right", fill="y")
-        self.log = tk.Text(wrap, width=44, bg="#fafafa", fg="#222", relief="flat", wrap="word", state="disabled",
+        self.log = tk.Text(wrap, width=44, height=6, bg="#fafafa", fg="#222", relief="flat", wrap="word", state="disabled",
                            font=("Consolas", 9), yscrollcommand=sb.set, highlightthickness=0, padx=6, pady=4)
         self.log.pack(side="left", fill="both", expand=True)
         sb.config(command=self.log.yview)
@@ -2421,13 +2556,9 @@ class MainGui:
         d["run"] = self.btn(f, "開始", cmd, "dark", w=S(90), h=34, size=11)
         d["run"].pack(side="right")
         if not other:
-            seg = tk.Frame(f, bg=GCARD)
-            seg.pack(side="left", padx=(S(12), 0))
-            d["seg"] = {}
-            for role in (ROLE_HOST, ROLE_GUEST, "停止"):
-                b = self.btn(seg, role, (lambda rr=role: self.set_role(i, rr)), "gray", w=S(68), h=28, size=9)
-                b.pack(side="left", padx=(0, S(4)))
-                d["seg"][role] = b
+            d["seg"] = Seg(f, [ROLE_HOST, ROLE_GUEST, "停止"], (lambda role, ii=i: self.set_role(ii, role)), S(70), S(34),
+                           self.font(9, True), GCARD)
+            d["seg"].pack(side="left", padx=(S(12), 0))
         mid = tk.Frame(f, bg=GCARD)
         mid.pack(side="left", padx=S(12), fill="x", expand=True)
         d["st"] = tk.Label(mid, text="待機中", bg=GCARD, fg="#222", font=self.font(10, True), anchor="w")
@@ -2547,7 +2678,7 @@ class MainGui:
         items = [self.btn(self.attr_flow, "すべて", lambda: self.set_filter(attr=""), "dark" if not self.f_attr else "gray", h=26, size=9)]
         for a in ATTRS:
             items.append(self.btn(self.attr_flow, a + "属性", (lambda aa=a: self.set_filter(attr=aa)),
-                                  "dark" if self.f_attr == a else "gray", h=26, size=9))
+                                  "dark" if self.f_attr == a else "gray", h=28, size=9, icon=attr_img(a, S(20))))
         self.attr_flow.set_items(items)
         order = (self.s or {}).get("diff_order") or []
         ds = sorted({q.get("diff") for q in qs if q.get("diff")},
@@ -2585,10 +2716,16 @@ class MainGui:
     def suggest(self):
         S = self.S
         self.sugg = self.candidates()
+        if len(self.sugg) > 60:                       # 多すぎると重いので、絞り込んでもらう
+            extra = len(self.sugg) - 60
+            self.sugg = self.sugg[:60]
+        else:
+            extra = 0
         self.sel = 0 if self.sugg else -1
         if not self.sugg:
             self.close_pop()
             return
+        self.rowh = S(34)
         if self.pop is None:
             p = self.pop = tk.Toplevel(self.root)
             p.overrideredirect(True)
@@ -2597,27 +2734,85 @@ class MainGui:
             except Exception:
                 pass
             p.configure(bg=GLINE)
-            self.lb = tk.Listbox(p, bd=0, highlightthickness=0, relief="flat", activestyle="none", font=self.font(10),
-                                 bg="#ffffff", fg="#111", selectbackground="#111", selectforeground="#fff",
-                                 height=10, exportselection=False)
-            self.lb.pack(fill="both", expand=True, padx=1, pady=1)
-            self.lb.bind("<ButtonRelease-1>", self.lb_click)
-        self.lb.delete(0, "end")
-        for q in self.sugg:
+            self.pop_hover = False
+            p.bind("<Enter>", lambda e: setattr(self, "pop_hover", True))
+            p.bind("<Leave>", lambda e: setattr(self, "pop_hover", False))
+            self.pcv = tk.Canvas(p, bg="#ffffff", highlightthickness=0, bd=0)
+            self.pcv.pack(fill="both", expand=True, padx=1, pady=1)
+            self.pin = tk.Frame(self.pcv, bg="#ffffff")
+            self.pwin = self.pcv.create_window(0, 0, window=self.pin, anchor="nw")
+            self.pcv.bind("<Configure>", lambda e: self.pcv.itemconfigure(self.pwin, width=e.width))
+            self.pcv.bind("<MouseWheel>", self.pop_wheel)
+        for w in self.pin.winfo_children():
+            w.destroy()
+        self.prow = []
+        for k, q in enumerate(self.sugg):
+            row = tk.Frame(self.pin, bg="#ffffff", height=self.rowh, cursor="hand2")
+            row.pack(fill="x")
+            row.pack_propagate(False)
             if q.get("free"):
-                self.lb.insert("end", "「%s」でそのまま検索" % q["monster"])
+                ic = tk.Label(row, text="✎", bg="#ffffff", fg="#666", font=self.font(11), width=3)
+                nm = "「%s」でそのまま検索" % q["monster"]
             else:
-                tag = "  ".join(x for x in (q.get("attr", ""), q.get("diff", "")) if x)
-                pre = "★ " if q.get("hist") else ""
-                self.lb.insert("end", pre + q["monster"] + ("    " + tag if tag else ""))
-        self.lb.configure(height=min(10, len(self.sugg)))
-        self.lb.selection_clear(0, "end")
-        self.lb.selection_set(0)
+                im = attr_img(q.get("attr"), S(22)) if q.get("attr") else None
+                ic = tk.Label(row, image=im, bg="#ffffff", width=S(30)) if im is not None else tk.Label(row, text="★" if q.get("hist") else "", bg="#ffffff", fg="#999", width=3)
+                if im is not None:
+                    ic.image = im
+                nm = q["monster"]
+            ic.pack(side="left", padx=(S(8), S(2)))
+            lab = tk.Label(row, text=nm, bg="#ffffff", fg="#111", font=self.font(10), anchor="w")
+            lab.pack(side="left", fill="x", expand=True)
+            parts = [row, ic, lab]
+            if q.get("diff") and not q.get("free"):
+                bd = tk.Label(row, text=q["diff"], bg="#ececec", fg="#444", font=self.font(8, True), padx=8)
+                bd.pack(side="right", padx=S(10))
+                parts.append(bd)
+            for w in parts:
+                w.bind("<Button-1>", (lambda e, kk=k: self.pick_idx(kk)))
+                w.bind("<Enter>", (lambda e, kk=k: self.set_sel(kk, False)))
+                w.bind("<MouseWheel>", self.pop_wheel)
+            self.prow.append(parts)
+        if extra:
+            tk.Label(self.pin, text="…ほか %d件(絞り込んでください)" % extra, bg="#ffffff", fg="#888", font=self.font(9), pady=6).pack(fill="x")
         self.root.update_idletasks()
+        vis = min(10, len(self.sugg)) * self.rowh + (S(26) if extra and len(self.sugg) <= 10 else 0)
+        self.pcv.configure(scrollregion=(0, 0, 10, self.pin.winfo_reqheight()))
+        self.pcv.yview_moveto(0)
         x = self.entry.winfo_rootx()
         y = self.entry.winfo_rooty() + self.entry.winfo_height() + S(2)
-        self.pop.geometry("%dx%d+%d+%d" % (self.entry.winfo_width(), self.lb.winfo_reqheight() + 2, x, y))
+        self.pop.geometry("%dx%d+%d+%d" % (self.entry.winfo_width(), vis + 2, x, y))
         self.pop.lift()
+        self.set_sel(0, False)
+
+    def set_sel(self, k, scroll=True):
+        if not self.prow or not (0 <= k < len(self.prow)):
+            return
+        old = self.sel
+        self.sel = k
+        for idx, on in ((old, False), (k, True)):
+            if 0 <= idx < len(self.prow):
+                for w in self.prow[idx]:
+                    try:
+                        w.configure(bg="#111111" if on else "#ffffff")
+                        if isinstance(w, tk.Label) and w.cget("text"):
+                            if w.cget("bg") == "#111111" or on:
+                                pass
+                    except Exception:
+                        pass
+                self.prow[idx][2].configure(fg="#ffffff" if on else "#111111")
+                if len(self.prow[idx]) > 3:
+                    self.prow[idx][3].configure(fg="#dddddd" if on else "#444444")
+        if scroll:
+            tot = max(1, self.pin.winfo_reqheight())
+            top, bot = self.pcv.yview()
+            y0, y1 = k * self.rowh / tot, (k + 1) * self.rowh / tot
+            if y0 < top:
+                self.pcv.yview_moveto(y0)
+            elif y1 > bot:
+                self.pcv.yview_moveto(y1 - (bot - top))
+
+    def pop_wheel(self, e):
+        self.pcv.yview_scroll(int(-e.delta / 120) * 2, "units")
 
     def close_pop(self):
         if self.pop is not None:
@@ -2626,21 +2821,19 @@ class MainGui:
             except Exception:
                 pass
             self.pop = None
-        self.sugg, self.sel = [], -1
+        self.pop_hover = False
+        self.sugg, self.sel, self.prow = [], -1, []
 
     def move_sel(self, d):
         if not self.sugg or self.pop is None:
             self.suggest()
             return "break"
-        self.sel = max(0, min(len(self.sugg) - 1, self.sel + d))
-        self.lb.selection_clear(0, "end")
-        self.lb.selection_set(self.sel)
-        self.lb.see(self.sel)
+        self.set_sel(max(0, min(len(self.sugg) - 1, self.sel + d)))
         return "break"
 
-    def lb_click(self, e):
+    def pick_idx(self, k):
         try:
-            q = self.sugg[self.lb.nearest(e.y)]
+            q = self.sugg[k]
         except Exception:
             return
         self.pick(q["monster"], q.get("attr", ""), q.get("diff", ""))
@@ -2653,6 +2846,8 @@ class MainGui:
 
     def e_out(self):
         try:
+            if getattr(self, "pop_hover", False):
+                return
             if self.root.focus_get() is not self.entry:
                 self.close_pop()
                 self.entry.delete(0, "end")
@@ -2700,9 +2895,9 @@ class MainGui:
         else:
             pk = s.get("pick") or {}
             tk.Label(self.picked, text="選択中", bg=GCARD, fg="#888", font=self.font(9)).pack(side="left", padx=(0, S(8)))
-            if pk.get("attr"):
-                tk.Label(self.picked, text=pk["attr"], bg=ATTR_COL.get(pk["attr"], "#999"), fg="#fff",
-                         font=self.font(9, True), width=2).pack(side="left", padx=(0, S(6)))
+            if pk.get("attr") and attr_img(pk["attr"], S(24)) is not None:
+                il = tk.Label(self.picked, image=attr_img(pk["attr"], S(24)), bg=GCARD)
+                il.pack(side="left", padx=(0, S(6)))
             tk.Label(self.picked, text=m, bg=GCARD, fg="#111", font=self.font(11, True)).pack(side="left")
             if pk.get("diff"):
                 tk.Label(self.picked, text=pk["diff"], bg="#e6e6e6", fg="#333", font=self.font(9, True), padx=6).pack(side="left", padx=(S(8), 0))
@@ -2713,7 +2908,8 @@ class MainGui:
             items.append(tk.Label(self.hist, text="履歴", bg=GCARD, fg="#888", font=self.font(9)))
         for q in hs:
             lab = q["monster"] + ("(%s)" % q["diff"] if q.get("diff") else "")
-            items.append(self.btn(self.hist, lab, (lambda qq=q: self.pick(qq["monster"], qq.get("attr", ""), qq.get("diff", ""))), "soft", h=24, size=9, bold=False))
+            items.append(self.btn(self.hist, lab, (lambda qq=q: self.pick(qq["monster"], qq.get("attr", ""), qq.get("diff", ""))), "soft", h=26, size=9, bold=False,
+                                  icon=attr_img(q.get("attr"), S(18)) if q.get("attr") else None))
         self.hist.set_items(items)
 
     # ------------------------------------------------------------ 表示の更新
@@ -2749,10 +2945,7 @@ class MainGui:
         if self.tab == "main":
             for i, d in enumerate(self.rows):
                 it = insts[i]
-                for role, b in d["seg"].items():
-                    on = (it["role"] == role)
-                    b.update_btn(color="#111111" if on else "#ffffff", hover="#333333" if on else "#f0f0f0",
-                                 fg="#ffffff" if on else ("#bbbbbb" if it["running"] else "#333333"))
+                d["seg"].set(it["role"], it["running"])
                 d["st"].configure(text=it["status"] if it["running"] else "待機中")
                 d["lap"].configure(text=("%d周完了" % it["lap"]) if it.get("lap") else "")
                 d["run"].update_btn(text="停止" if it["running"] else "開始", color="#4a4a4a" if it["running"] else "#111111",
