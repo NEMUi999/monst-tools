@@ -71,7 +71,7 @@ GW_URL = "https://xn--eckwa2aa3a9c8j8bve9d.gamewith.jp/article/show/36025"  # Ga
 
 WEB_PORT = 8767                                          # スマホ操作/画面用のポート(固定)
 DEFAULT_ADB = r"C:\LDPlayer\LDPlayer9\adb.exe"
-APP_VERSION = "6.0"
+APP_VERSION = "6.1"
 
 REF_W, REF_H = 432, 768  # 画像認識・座標の基準解像度(スクショと同じ)
 
@@ -1797,11 +1797,15 @@ class NativeMini:
         return out
 
     def _suggest(self):
+        S = self.S
         self.sugg = self._candidates()
         self.sel = 0 if self.sugg else -1
         if not self.sugg:
             self._close_pop()
             return
+        rh = self.rowh = S(34)
+        shown = min(8, len(self.sugg))
+        w = max(S(320), self.entry.winfo_width() + S(8))
         if self.pop is None:
             p = self.pop = tk.Toplevel(self.root)
             p.overrideredirect(True)
@@ -1810,26 +1814,74 @@ class NativeMini:
             except Exception:
                 pass
             p.configure(bg=MC["line"])
-            self.lb = tk.Listbox(p, bd=0, highlightthickness=0, relief="flat", activestyle="none", font=self.F(10),
-                                 bg="#ffffff", fg=MC["text"], selectbackground=MC["acc"], selectforeground="#ffffff",
-                                 height=8, exportselection=False)
-            self.lb.pack(fill="both", expand=True, padx=1, pady=1)
-            self.lb.bind("<ButtonRelease-1>", self._lb_click)
-        self.lb.delete(0, "end")
-        for q in self.sugg:
+            self.pcv = tk.Canvas(p, bd=0, highlightthickness=0, bg="#ffffff")
+            self.pcv.pack(fill="both", expand=True, padx=1, pady=1)
+            self.pcv.bind("<Button-1>", lambda e: self._pick_idx(int(self.pcv.canvasy(e.y) // self.rowh)))
+            self.pcv.bind("<Motion>", lambda e: self._set_sel(int(self.pcv.canvasy(e.y) // self.rowh), False))
+            self.pcv.bind("<MouseWheel>", lambda e: self.pcv.yview_scroll(int(-e.delta / 120) * 2, "units"))
+        cv = self.pcv
+        cv.delete("all")
+        self.prow, self._pimgs = [], []
+        fn, fb = self.F(10), self.F(8, True)
+        iw = w - 2
+        for k, q in enumerate(self.sugg):
+            y = k * rh
+            rect = cv.create_rectangle(0, y, iw, y + rh, fill="#ffffff", outline="")
+            x = S(10)
             if q.get("free"):
-                self.lb.insert("end", "「%s」でそのまま検索" % q["monster"])
+                cv.create_text(x + S(8), y + rh // 2, text="✎", fill="#666", font=fn)
+                nm = "「%s」でそのまま検索" % q["monster"]
             else:
-                tag = "  ".join(x for x in (q.get("attr", ""), q.get("diff", "")) if x)
-                self.lb.insert("end", q["monster"] + ("    " + tag if tag else ""))
-        self.lb.configure(height=min(8, len(self.sugg)))
-        self.lb.selection_clear(0, "end")
-        self.lb.selection_set(0)
-        self.root.update_idletasks()
-        x = self.entry.winfo_rootx() - self.S(4)
-        y = self.entry.winfo_rooty() + self.entry.winfo_height() + self.S(8)
-        self.pop.geometry("%dx%d+%d+%d" % (max(self.S(320), self.entry.winfo_width() + self.S(8)), self.lb.winfo_reqheight() + 2, x, y))
+                try:
+                    im = attr_img(q.get("attr"), S(22)) if q.get("attr") else None
+                except Exception:
+                    im = None
+                if im is not None:
+                    self._pimgs.append(im)
+                    cv.create_image(x + S(2), y + rh // 2, image=im, anchor="w")
+                nm = q["monster"]
+            name = cv.create_text(x + S(36), y + rh // 2, text=nm, anchor="w", fill=MC["text"], font=fn)
+            bd = brect = None
+            if q.get("diff") and not q.get("free"):
+                bd = cv.create_text(iw - S(14), y + rh // 2, text=q["diff"], anchor="e", fill="#444", font=fb)
+                bb = cv.bbox(bd)
+                brect = cv.create_rectangle(bb[0] - S(6), bb[1] - S(2), bb[2] + S(6), bb[3] + S(2), fill="#ececec", outline="")
+                cv.tag_raise(bd, brect)
+            self.prow.append((rect, name, brect, bd))
+        cv.configure(scrollregion=(0, 0, iw, len(self.sugg) * rh))
+        cv.yview_moveto(0)
+        h = shown * rh + 2
+        self.sel = -1
+        self._set_sel(0, False)
+        x = self.entry.winfo_rootx() - S(4)
+        y = self.entry.winfo_rooty() + self.entry.winfo_height() + S(8)
+        self.pop.geometry("%dx%d+%d+%d" % (w, h, x, y))
         self.pop.lift()
+
+    def _set_sel(self, k, scroll=True):
+        if not self.prow or not (0 <= k < len(self.prow)):
+            return
+        old = self.sel
+        if old == k and not scroll:
+            return
+        self.sel = k
+        cv = self.pcv
+        for idx, on in ((old, False), (k, True)):
+            if 0 <= idx < len(self.prow):
+                rect, name, brect, bd = self.prow[idx]
+                cv.itemconfigure(rect, fill="#111111" if on else "#ffffff")
+                cv.itemconfigure(name, fill="#ffffff" if on else MC["text"])
+                if brect:
+                    cv.itemconfigure(brect, fill="#3a3a3a" if on else "#ececec")
+                    cv.itemconfigure(bd, fill="#eeeeee" if on else "#444444")
+        if scroll:
+            tot = max(1, len(self.sugg) * self.rowh)
+            top, bot = cv.yview()
+            y0, y1 = k * self.rowh / tot, (k + 1) * self.rowh / tot
+            if y0 < top:
+                cv.yview_moveto(y0)
+            elif y1 > bot:
+                cv.yview_moveto(y1 - (bot - top))
 
     def _close_pop(self):
         if self.pop is not None:
@@ -1838,20 +1890,16 @@ class NativeMini:
             except Exception:
                 pass
             self.pop = None
-        self.sugg, self.sel = [], -1
+        self.sugg, self.sel, self.prow = [], -1, []
 
     def _move_sel(self, d):
         if not self.sugg or self.pop is None:
             return "break"
-        self.sel = max(0, min(len(self.sugg) - 1, self.sel + d))
-        self.lb.selection_clear(0, "end")
-        self.lb.selection_set(self.sel)
-        self.lb.see(self.sel)
+        self._set_sel(max(0, min(len(self.sugg) - 1, self.sel + d)))
         return "break"
 
-    def _lb_click(self, e):
+    def _pick_idx(self, idx):
         try:
-            idx = self.lb.nearest(e.y)
             q = self.sugg[idx]
         except Exception:
             return
@@ -2849,8 +2897,7 @@ class MainGui:
         if diff is not None:
             self.f_diff = diff
         self.build_chips()
-        if self.pop is not None or self.root.focus_get() is self.entry:
-            self.suggest()
+        self.suggest()                                  # 絞り込んだ結果が、すぐ見えるように候補を開く
 
     def candidates(self):
         txt = self.entry.get().strip()
@@ -2861,7 +2908,8 @@ class MainGui:
               and (not self.f_diff or q.get("diff") == self.f_diff) and (not k or k in _norm_kana(q["monster"]))]
         out = []
         if not txt:
-            out += [dict(h, hist=True) for h in list(self.ctrl.history)[:5]]
+            out += [dict(h, hist=True) for h in list(self.ctrl.history)
+                    if (not self.f_attr or h.get('attr') == self.f_attr) and (not self.f_diff or h.get('diff') == self.f_diff)][:5]
         out += qs[:200]
         if txt and not any(q["monster"] == txt for q in self.quests()):
             out.append({"monster": txt, "attr": "", "diff": "", "free": True})
