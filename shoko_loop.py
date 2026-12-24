@@ -71,7 +71,7 @@ GW_URL = "https://xn--eckwa2aa3a9c8j8bve9d.gamewith.jp/article/show/36025"  # Ga
 
 WEB_PORT = 8767                                          # スマホ操作/画面用のポート(固定)
 DEFAULT_ADB = r"C:\LDPlayer\LDPlayer9\adb.exe"
-APP_VERSION = "5.9"
+APP_VERSION = "6.0"
 
 REF_W, REF_H = 432, 768  # 画像認識・座標の基準解像度(スクショと同じ)
 
@@ -2284,7 +2284,12 @@ class RCard(tk.Canvas if NATIVE_MINI_OK else object):
             self._draw(e.width, e.height)
 
     def _draw(self, w, h):
-        img = card_img(w, h, self.rad, self.fill, self.page_bg, self.border, self.shadow)
+        ck = getattr(self, "cache", None)
+        img = ck.get((w, h)) if ck is not None else None
+        if img is None:
+            img = card_img(w, h, self.rad, self.fill, self.page_bg, self.border, self.shadow)
+            if ck is not None and len(ck) < 24:
+                ck[(w, h)] = img
         self._photo = img                                  # 参照を持っておかないと、画像が消えてしまう
         self.delete("bg")
         if img is not None:
@@ -2870,61 +2875,63 @@ class MainGui:
         if not self.sugg:
             self.close_pop()
             return
-        self.rowh = S(36)
-        self.root.update_idletasks()
+        self.rowh = rh = S(36)
         rx = self.entry.winfo_rootx() - self.root.winfo_rootx()
         ry = self.entry.winfo_rooty() - self.root.winfo_rooty() + self.entry.winfo_height() + S(2)
         ew = self.entry.winfo_width()
         bottom_limit = self.root.winfo_height() - S(84)           # 下の操作バーにかぶらない
         pad = S(16) // 3 + 1 + 5
-        fit = max(3, int((bottom_limit - ry - 2 * pad) // self.rowh))
+        fit = max(3, int((bottom_limit - ry - 2 * pad) // rh))
         rows = min(10, len(self.sugg) + (1 if extra else 0), fit)
-        height = rows * self.rowh + 2 * pad
-        if self.pop is None:
-            self.pop = RCard(self.root, "#ffffff", radius=S(16), stretch=True)
-            self.pcv = tk.Canvas(self.pop.inner, bg="#ffffff", highlightthickness=0, bd=0)
+        height = rows * rh + 2 * pad
+        cw = ew + 2 * pad - S(8)
+        iw = cw - 2 * pad
+        if getattr(self, "_pop_obj", None) is None:        # 作りっぱなしにして使い回す(毎回作ると重い)
+            self._pop_obj = RCard(self.root, "#ffffff", radius=S(16), stretch=True)
+            self._pop_obj.cache = {}
+            self.pcv = tk.Canvas(self._pop_obj.inner, bg="#ffffff", highlightthickness=0, bd=0)
             self.pcv.pack(fill="both", expand=True)
-            self.pin = tk.Frame(self.pcv, bg="#ffffff")
-            self.pwin = self.pcv.create_window(0, 0, window=self.pin, anchor="nw")
-            self.pcv.bind("<Configure>", lambda e: self.pcv.itemconfigure(self.pwin, width=e.width))
             self.pcv.bind("<MouseWheel>", self.pop_wheel)
-        self.pop.place(x=rx - pad + S(4), y=ry, width=ew + 2 * pad - S(8), height=height)
+            self.pcv.bind("<Button-1>", lambda e: self.pick_idx(int(self.pcv.canvasy(e.y) // self.rowh)))
+            self.pcv.bind("<Motion>", lambda e: self.set_sel(int(self.pcv.canvasy(e.y) // self.rowh), False))
+        self.pop = self._pop_obj
+        self.pop.place(x=rx - pad + S(4), y=ry, width=cw, height=height)
         tk.Misc.lift(self.pop)
-        for w in self.pin.winfo_children():
-            w.destroy()
+        cv = self.pcv
+        cv.delete("all")
         self.prow = []
+        self._pimgs = []
+        fn, fb = self.font(11), self.font(9, True)
         for k, q in enumerate(self.sugg):
-            row = tk.Frame(self.pin, bg="#ffffff", height=self.rowh, cursor="hand2")
-            row.pack(fill="x")
-            row.pack_propagate(False)
+            y = k * rh
+            rect = cv.create_rectangle(0, y, iw, y + rh, fill="#ffffff", outline="")
+            x = S(14)
             if q.get("free"):
-                ic = tk.Label(row, text="✎", bg="#ffffff", fg="#666", font=self.font(11), width=3)
+                cv.create_text(x + S(8), y + rh // 2, text="✎", fill="#666", font=fn)
                 nm = "「%s」でそのまま検索" % q["monster"]
             else:
                 im = attr_img(q.get("attr"), S(24)) if q.get("attr") else None
-                ic = tk.Label(row, image=im, bg="#ffffff", width=S(32)) if im is not None else tk.Label(row, text="★" if q.get("hist") else "", bg="#ffffff", fg="#999", width=3)
                 if im is not None:
-                    ic.image = im
+                    self._pimgs.append(im)
+                    cv.create_image(x + S(2), y + rh // 2, image=im, anchor="w")
+                elif q.get("hist"):
+                    cv.create_text(x + S(8), y + rh // 2, text="★", fill="#999", font=fn)
                 nm = q["monster"]
-            ic.pack(side="left", padx=(S(8), S(2)))
-            lab = tk.Label(row, text=nm, bg="#ffffff", fg="#111", font=self.font(11), anchor="w")
-            lab.pack(side="left", fill="x", expand=True)
-            parts = [row, ic, lab]
+            name = cv.create_text(x + S(40), y + rh // 2, text=nm, anchor="w", fill="#111", font=fn)
+            bd = brect = None
             if q.get("diff") and not q.get("free"):
-                bd = tk.Label(row, text=q["diff"], bg="#ececec", fg="#444", font=self.font(9, True), padx=8)
-                bd.pack(side="right", padx=S(10))
-                parts.append(bd)
-            for w in parts:
-                w.bind("<Button-1>", (lambda e, kk=k: self.pick_idx(kk)))
-                w.bind("<Enter>", (lambda e, kk=k: self.set_sel(kk, False)))
-                w.bind("<MouseWheel>", self.pop_wheel)
-            self.prow.append(parts)
+                bd = cv.create_text(iw - S(18), y + rh // 2, text=q["diff"], anchor="e", fill="#444", font=fb)
+                bb = cv.bbox(bd)
+                brect = cv.create_rectangle(bb[0] - S(7), bb[1] - S(2), bb[2] + S(7), bb[3] + S(2), fill="#ececec", outline="")
+                cv.tag_raise(bd, brect)
+            self.prow.append((rect, name, brect, bd))
+        tot = len(self.sugg) * rh
         if extra:
-            tk.Label(self.pin, text="…ほか %d件(絞り込んでください)" % extra, bg="#ffffff", fg="#888", font=self.font(9),
-                     height=2).pack(fill="x")
-        self.root.update_idletasks()
-        self.pcv.configure(scrollregion=(0, 0, 10, self.pin.winfo_reqheight()))
-        self.pcv.yview_moveto(0)
+            cv.create_text(iw // 2, tot + rh // 2, text="…ほか %d件(絞り込んでください)" % extra, fill="#888", font=self.font(9))
+            tot += rh
+        self._ptot = tot
+        cv.configure(scrollregion=(0, 0, iw, tot))
+        cv.yview_moveto(0)
         self.sel = -1
         self.set_sel(0, False)
 
@@ -2932,26 +2939,26 @@ class MainGui:
         if not self.prow or not (0 <= k < len(self.prow)):
             return
         old = self.sel
+        if old == k and not scroll:
+            return
         self.sel = k
+        cv = self.pcv
         for idx, on in ((old, False), (k, True)):
             if 0 <= idx < len(self.prow):
-                parts = self.prow[idx]
-                for w in parts:
-                    try:
-                        w.configure(bg="#111111" if on else "#ffffff")
-                    except Exception:
-                        pass
-                parts[2].configure(fg="#ffffff" if on else "#111111")
-                if len(parts) > 3:
-                    parts[3].configure(bg="#3a3a3a" if on else "#ececec", fg="#eeeeee" if on else "#444444")
+                rect, name, brect, bd = self.prow[idx]
+                cv.itemconfigure(rect, fill="#111111" if on else "#ffffff")
+                cv.itemconfigure(name, fill="#ffffff" if on else "#111111")
+                if brect:
+                    cv.itemconfigure(brect, fill="#3a3a3a" if on else "#ececec")
+                    cv.itemconfigure(bd, fill="#eeeeee" if on else "#444444")
         if scroll:
-            tot = max(1, self.pin.winfo_reqheight())
-            top, bot = self.pcv.yview()
+            tot = max(1, self._ptot)
+            top, bot = cv.yview()
             y0, y1 = k * self.rowh / tot, (k + 1) * self.rowh / tot
             if y0 < top:
-                self.pcv.yview_moveto(y0)
+                cv.yview_moveto(y0)
             elif y1 > bot:
-                self.pcv.yview_moveto(y1 - (bot - top))
+                cv.yview_moveto(y1 - (bot - top))
 
     def pop_wheel(self, e):
         self.pcv.yview_scroll(int(-e.delta / 120) * 2, "units")
@@ -2959,7 +2966,7 @@ class MainGui:
     def close_pop(self):
         if self.pop is not None:
             try:
-                self.pop.destroy()
+                self.pop.place_forget()
             except Exception:
                 pass
             self.pop = None
