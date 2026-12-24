@@ -1,0 +1,4290 @@
+# -*- coding: utf-8 -*-
+"""
+書庫周回ツール (第3段階: ブラウザUI + スマホ操作)
+  モンスト「追憶の書庫」のマルチ周回を、LDPlayerの複数インスタンスで自動化する。
+  - ホスト: クエスト選択(1周目のみ) → マルチ募集(みんなと) → 出撃 → 全員揃ったらスタート
+  - ゲスト: マルチ参加 → 募集リストの募集に参加(見つからなければ再検索) → 出撃
+  - 共通  : クエスト中はランダムドラッグ連打 → リザルトを進めてホームへ → ループ
+  - クエスト一覧: GameWithから取得(quests.json に保存) → 属性/難易度/名前で絞り込み → プルダウンで選択
+  - 画面は内蔵Webサーバ(ポート8767)のページ。PCでは専用ウィンドウ、スマホ(Tailscale)からも同じ画面で操作できる
+
+必要なもの: Python 3.9+, pip install opencv-python numpy, adb(ミニ表示にtkinter使用・なくても動きます)
+画像認識は templates/ フォルダのPNGを使用(基準解像度 432x768)。
+exe化は build_exe.bat を実行(PyInstaller)。
+"""
+import os
+import re
+import sys
+import csv
+import json
+import time
+import math
+import random
+import base64
+import queue
+import threading
+import subprocess
+import traceback
+import datetime
+import socket
+import struct
+import secrets
+import hashlib
+import shutil
+import hmac
+import ipaddress
+import collections
+import webbrowser
+import urllib.request
+import urllib.parse
+from html.parser import HTMLParser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.cookies import SimpleCookie
+
+import numpy as np
+import cv2
+
+# ---------------------------------------------------------------- 基本設定
+FROZEN = bool(getattr(sys, "frozen", False))
+if FROZEN:
+    BASE_DIR = os.path.dirname(sys.executable)          # exeと同じ場所(設定/キャッシュ/debug)
+    BUNDLE_DIR = getattr(sys, "_MEIPASS", BASE_DIR)     # exeに同梱されたファイルの展開先
+else:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+    BUNDLE_DIR = BASE_DIR
+
+
+def _template_dir():
+    ext = os.path.join(BASE_DIR, "templates")           # exeの隣に templates があれば優先
+    if os.path.isdir(ext):
+        return ext
+    return os.path.join(BUNDLE_DIR, "templates")
+
+
+TEMPLATE_DIR = _template_dir()
+CONFIG_PATH = os.path.join(BASE_DIR, "shoko_loop_config.json")
+QUESTS_JSON = os.path.join(BASE_DIR, "quests.json")     # 取得したクエスト一覧のキャッシュ
+QUESTS_CSV = os.path.join(BASE_DIR, "quests.csv")       # 手動で足したい分(モンスター名,属性,難易度)
+DEBUG_DIR = os.path.join(BASE_DIR, "debug")
+
+GW_URL = "https://xn--eckwa2aa3a9c8j8bve9d.gamewith.jp/article/show/36025"  # GameWith 追憶の書庫の一覧
+
+WEB_PORT = 8767                                          # スマホ操作/画面用のポート(固定)
+DEFAULT_ADB = r"C:\LDPlayer\LDPlayer9\adb.exe"
+APP_VERSION = "5.5"
+
+REF_W, REF_H = 432, 768  # 画像認識・座標の基準解像度(スクショと同じ)
+
+ROLE_HOST = "ホスト"
+ROLE_GUEST = "ゲスト"
+ROLE_OFF = "停止"
+ROLES = [ROLE_HOST, ROLE_GUEST, ROLE_OFF]
+
+ADBKB_PKG = "com.android.adbkeyboard"
+ADBKB_IME = "com.android.adbkeyboard/.AdbIME"
+
+ATTRS = ["火", "水", "木", "光", "闇"]
+DIFF_ORDER = ["黎絶", "轟絶", "爆絶", "超絶", "超究極", "激究極", "星5制限", "究極", "極", "イベント"]
+
+# テンプレート名: (検索範囲 x0,y0,x1,y1 , しきい値)
+TEMPLATE_SPECS = {
+    "home_multi":       ((260, 610, 432, 700), 0.80),
+    "home_shortcut":    ((150, 550, 290, 600), 0.80),
+    "quest_select":     ((0, 80, 80, 145),     0.80),
+    "lib_header":       ((60, 90, 200, 145),   0.80),
+    "playtype_header":  ((60, 90, 200, 145),   0.80),
+    "method_header":    ((60, 90, 200, 145),   0.80),
+    "deck_header":      ((60, 90, 200, 145),   0.80),
+    "wait_header":      ((60, 90, 250, 145),   0.80),
+    "list_header":      ((60, 90, 200, 145),   0.80),
+    "notfound_title":   ((60, 290, 380, 360),  0.80),   # 「募集が見つかりません」
+    "notfound_refresh": ((100, 470, 340, 610), 0.70),   # そのダイアログの「再検索」
+    "slot_waiting":     ((100, 260, 400, 480), 0.80),
+    "start_btn":        ((100, 560, 340, 690), 0.60),
+    "sortie_btn":       ((100, 460, 340, 690), 0.80),
+    "ok_small":         ((60, 200, 380, 650),  0.74),
+    "ok_wide":          ((60, 690, 380, 768),  0.74),
+    "special_header":   ((60, 0, 380, 75),     0.80),
+    "battle_label":     ((0, 670, 90, 730),    0.80),
+    "disc_text":        ((60, 320, 380, 420),  0.80),   # 「参加していた募集リストとの接続が切れました」
+    "disc_refresh":     ((100, 430, 340, 540), 0.70),   # そのダイアログの「再検索」
+    "ok_news":          ((60, 560, 380, 740),  0.75),   # アカウント入れ替え後に出る「お知らせ」のOK
+}
+
+EMBEDDED_TEMPLATES = {
+    "ok_news": "iVBORw0KGgoAAAANSUhEUgAAAFwAAAAaCAIAAAC1jKx+AAAHBElEQVRYCc3BCXDNBwLH8e/v//LyEi+Rl0RCRYtSWkppFMGOs+Is695MInVPorbWsTVstbJrhrqmZYa6ilpGO+2uvXqwO62lZVjLsBOa0UpLJptDHE2KvPf++5785SheDklnPx+VLAUv7lIwqCAqiNoRFUR9EuIuUe8EsqNG6No8EKZAIGpBBCLKCIuoRAQi6k7UnUAIdGUufgYGlQiLeFjCIh6WsAgfYRH1RyB05Zf4GVQQFlFGWEQtCYuoHyIQ8bCEASqcg48MHkiUk3hYtiAjLBbwlhTguc0dojoyML1US1hEnQlUkI4EAiEeTFQh6sD+9ChHn3QjqhWY3vyvbn7+pjvr74BEGceAX9uaPwOYJYU3P15mlhQC9i4Tg7tOcn99qPTsfm/h1wQmKhNViZpQ/ixk4CODGhEW8SDix+SMDn1hhaPHi57SW8XfFztd0TabDdNz4+DaHz75rb30BsInbNof7Z1GASX52UeX9Gxjy3W17tz45cNyhAPFBZfzNo125p2wG9SEqERYRLWUNxPDwE8gakFUIcoJi7A4U3cHxycVZme+tvClM9kFXbv3ev13K1wul9d9++LB7fowzeXAxzllX/CzE4Dsb74eN6j7qj63er3yXnCHoUBRUdHLM5JzTvwtqQM/f4IGIfyE8qaDgQEIP1FrwiLuK6TfHOf4t4C5L47duufDXs3pE0f7QcljFm+2O0KBj1bOaJ+1LdJhOlN3BXdPAbKysgb17nZg1fR2KW+YMrKyvpo0aVLmmVM/iyOjN+2jaCgCobypYOAnEGWERdSA8BP3ZUQ95lpySo0iC/Pz2rVtnRBdsiyBuDBKbY0az/og4pkhQOap40czhg+JyY+avMXRezqQmZmZ8ZtFu/fssTmc5/5zJik55dzZ02OfYH48ceEYoraERVRH6L9TkEAgLKIycX/iAUQF4eg2MWzaXqQvvzgydECfrYPoG4chfGxPj3DN/hPS1atX08f2n9f0VMeZG0L7zQYuX76cm5sbHx+fk32hS9dnb5dcH/04C+Np5uSBRAURgLg/YVFuKhISfqIKEYAISJQJHbzAOX4VcODAgbTxg3+fSJsILEZQ1KocIzzGNM0xI4YkXPs07dXV4YnzAY/HA9hstuLi78eMHNah6J/pnYgMQTyYsIi6ERblpoCBAFGZRN2Jco1GLnWOXgacPHlyamL8OwNpEUY51+Kj9sd7ADOmTy/6bNuWtcsjX1gMeDwet9vtcDiArMyzn83rNar5DUP8mKhMol4oNxkM/IRF+AiLqD1hEaGJ88MmrAaKi4v7Ptl0U0Jxy3DKRcz7NLjj816vNzEx0Tx3cM/aV2PHZwDHjx/fumXL6jVrwsPD3aWlOzJmJ1zYEhOKqEpYhI+wiIeinGQM7jCoOeEn7hAWcS/Hc+Mbp+1DAlJGDZ6hA09FUs615LC9be+ioqL+/fs3vXJ694qFMUlvAPv3758ycfTyyQNTVu4Ni4w5fy7z/WldU9vcCrFRhfATNSH8RPWUk0QZw6COhJ+4L8PVPHr5GSMsCti5dZNn75whce4gIcBmj1570XA1P3bs2KgRw0c2KVy5aE5U6lvAe/v2ZaRNenegYXQa1nL2dld0zJ6334zcPzc+BnGX8BP1Tjm/wE8gyogKomaERdwruH+aK3WDDOP6tWvLU5+fGnLCFWwihfad3njqZq/XmzZr5r5d29YlMDplRuS0zcDOHTvWL5yyewDhwVxs3Lnjax81iojeNrP/cPeXDhsVhEVUJiqIWlPORPwM7iUCkahCBGCfsjVywFRJBXl5V/6yJuq7I46WnZ2jlhAeu3Xj+l8tXNS7Sem6nrQYmByR9i6waePGXa+nv9MXVzClqPCxvs1f2nniyOc/bJncMxabqCACELUgLLo8HgxEdURlErVSguNGyvZOgycaNht3eT2eA7s3JL/0Shi3VnenVyyhPca55r4PrFu7Zv/qBZt7E+HAx2OSbTRrlXFoaVrS3LATTUKod6KCLo0DIZAIRDwME4pucebRoUa3MY+27WBinj9z+ugnf/jzxwcjHaQ/xbAWhNgIeqSd+7lJf/2OfZ8eNs79Y30Cje2U8ZjkN+t2sWPSt9sXTmjlAUQDED66NI4yEj4SDafYzaE8vX1eF27g8ZoOm9mnKelP0i4CmyhTcJOl/+ZfBfR7hKVdcAZRzmuSXawPLpoLnqaM8BP1RyB0aQwIRH2RKCNxL7fJ1VtcLKbETWwILZw4bUiUM6HEjcckSIQGIaowIf8msSE0FAMffTsaH8MgEGER9cUEgbCI+iYsohZMMNE3/bCHgw2vEDUmRMMQPxlRhUwQnuvocBCRrYnsiNsDwiIsokEJi/hpCYsoZ3i5fY3CL9AhCI+jaVdKRSBC1BPx/8kQ7nzyjvI/M5YOu+zaLi4AAAAASUVORK5CYII=",
+}
+
+# 参加者受付中の判定行(2P,3P,4P)
+SLOT_ROWS = [(110, 262, 400, 322), (110, 336, 400, 396), (110, 410, 400, 470)]
+
+# 操作座標(基準解像度432x768上)。shoko_loop_config.json の "coords" で上書き可能
+DEFAULT_COORDS = {
+    "home_quest_btn":      (215, 610),   # ホームの「クエスト」(ショートカット)ボタン
+    "home_multi_join":     (347, 656),   # ホームの「マルチ参加」
+    "shoko_icon":          (167, 380),   # クエスト選択: 追憶の書庫
+    "search_box":          (180, 290),   # 書庫: モンスター名で検索
+    "first_result":        (56, 415),    # 書庫: 検索後の先頭アイコン
+    "diff_top_row":        (150, 358),   # 難易度: 一番上の行
+    "playtype_multi":      (316, 410),   # プレイタイプ: マルチ募集
+    "method_minna":        (118, 410),   # 募集方法: みんなと
+    "host_sortie_default": (215, 622),
+    "guest_sortie_default": (215, 508),
+    "host_start_default":  (215, 616),
+    "recruit_first_card":  (215, 205),   # 募集リスト: 先頭の募集
+    "recruit_refresh":     (215, 678),   # 募集リスト: 再検索
+    "notfound_refresh":    (215, 533),
+    "disc_refresh":        (216, 478),   # 「接続が切れました」の再検索(募集が見つかりませんとは位置が違う)
+    "deck_item":           (62, 548),    # デッキ選択: 左の宝箱(お助けアイテム)
+    "home_tab":            (38, 735),    # 下部タブの「ホーム」   # 「募集が見つかりません」の再検索
+    "special_tap":         (216, 690),   # スペシャル報酬: 下部タップ
+    "unknown_tap":         (216, 195),   # 不明画面(演出など)のタップ。デッキ画面の「一括編成」(y≈450)などに当たらない上の方
+    "drag_area":           (30, 100, 402, 540),  # ランダムドラッグの範囲 x0,y0,x1,y1
+}
+
+# 座標タップのばらつき(±x, ±y)。ボタンの大きさに合わせてある
+DEFAULT_JITTER = {
+    "home_quest_btn": (20, 10), "home_multi_join": (18, 5), "shoko_icon": (18, 18),
+    "search_box": (80, 6), "first_result": (16, 16), "diff_top_row": (90, 9),
+    "playtype_multi": (55, 55), "method_minna": (55, 55),
+    "host_sortie_default": (40, 10), "guest_sortie_default": (40, 10),
+    "host_start_default": (45, 10), "recruit_first_card": (120, 28),
+    "recruit_refresh": (45, 9), "notfound_refresh": (40, 9), "disc_refresh": (40, 9), "home_tab": (16, 14), "deck_item": (14, 12),
+    "special_tap": (100, 35), "unknown_tap": (80, 25),
+}
+
+SCREEN_NAMES = {
+    "home": "ホーム", "quest_select": "クエスト選択", "lib": "追憶の書庫",
+    "playtype": "プレイタイプ選択", "method": "募集方法選択", "deck": "デッキ選択",
+    "wait": "ストライカー受付中", "list": "募集リスト", "list_empty": "募集が見つかりません",
+    "disconnected": "募集リストとの接続切れ", "quest": "クエスト中", "hint_ok": "クリア(ヒント)", "special": "スペシャル報酬",
+    "reward_ok": "報酬一覧", "unknown": "不明/演出",
+}
+
+
+# 「その他」タブの周回機能(同時にONにできるのは1つだけ)。id, 名前, 説明, 仮機能か
+QO_MODES = [
+    ("quest", "クエスト中だけ自動",
+     "クエストに入るまでは手で操作します。入ったのを確認したら、ランダム操作・OK・報酬の受け取りを自動で行い、ホームに戻ったら待機に戻ります。停止するまで繰り返します。", False),
+    ("reward", "クリア後のOKだけ自動(仮)",
+     "ヒントのOK・スペシャル報酬・報酬一覧のOKだけを押します。動作確認用の仮の機能です。", True),
+    ("join", "ホームでマルチ参加だけ(仮)",
+     "ホーム画面で「マルチ参加」だけを押します。動作確認用の仮の機能です。", True),
+]
+QO_IDS = [m[0] for m in QO_MODES]
+
+
+class AdbError(Exception):
+    pass
+
+
+def now_str():
+    return datetime.datetime.now().strftime("%H:%M:%S")
+
+
+# ---------------------------------------------------------------- ADB操作
+class Device:
+    def __init__(self, adb_path, serial):
+        self.adb = adb_path or "adb"
+        self.serial = serial
+        self.w, self.h = REF_W, REF_H
+        self.raw_ok = True    # 生のscreencap(PNG圧縮なし)が使えるか。失敗したらPNGに自動で切り替え
+
+    def _run(self, args, timeout=20):
+        cmd = [self.adb, "-s", self.serial] + list(args)
+        kw = {}
+        if os.name == "nt":
+            kw["creationflags"] = subprocess.CREATE_NO_WINDOW
+        try:
+            p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               stdin=subprocess.DEVNULL, timeout=timeout, **kw)
+        except FileNotFoundError:
+            raise AdbError("adbが見つかりません(ADBパスを確認してください)")
+        except subprocess.TimeoutExpired:
+            raise AdbError("adbがタイムアウトしました")
+        if p.returncode != 0:
+            msg = (p.stderr or b"").decode("utf-8", "ignore").strip()
+            raise AdbError(msg or "adbエラー(returncode=%d)" % p.returncode)
+        return p.stdout
+
+    @staticmethod
+    def _decode_raw(data):
+        """screencapの生データ(RGBA8888)をBGR画像にする。想定外の形式ならNone"""
+        if len(data) < 16:
+            return None
+        w, h, fmt = struct.unpack("<III", data[:12])
+        if not (100 <= w <= 4000 and 100 <= h <= 4000) or fmt != 1:
+            return None
+        head = len(data) - w * h * 4
+        if head not in (12, 16):
+            return None
+        arr = np.frombuffer(data, np.uint8, count=w * h * 4, offset=head).reshape(h, w, 4)
+        return cv2.cvtColor(arr, cv2.COLOR_RGBA2BGR)
+
+    def screenshot(self):
+        img = None
+        if self.raw_ok:
+            data = self._run(["exec-out", "screencap"], timeout=20)
+            try:
+                img = self._decode_raw(data)
+            except Exception:
+                img = None
+            if img is None:
+                self.raw_ok = False
+        if img is None:
+            data = self._run(["exec-out", "screencap", "-p"], timeout=20)
+            img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+            if img is None:
+                img = cv2.imdecode(np.frombuffer(data.replace(b"\r\n", b"\n"), np.uint8),
+                                   cv2.IMREAD_COLOR)
+        if img is None:
+            raise AdbError("スクショの取得に失敗しました")
+        self.h, self.w = img.shape[:2]
+        if (self.w, self.h) != (REF_W, REF_H):
+            img = cv2.resize(img, (REF_W, REF_H), interpolation=cv2.INTER_AREA)
+        return img
+
+    def _scale(self, x, y):
+        return int(round(x * self.w / REF_W)), int(round(y * self.h / REF_H))
+
+    def tap(self, x, y):
+        X, Y = self._scale(x, y)
+        self._run(["shell", "input", "tap", str(X), str(Y)])
+
+    def swipe(self, x1, y1, x2, y2, dur_ms):
+        X1, Y1 = self._scale(x1, y1)
+        X2, Y2 = self._scale(x2, y2)
+        self._run(["shell", "input", "swipe", str(X1), str(Y1), str(X2), str(Y2), str(int(dur_ms))])
+
+    def keyevent(self, code):
+        self._run(["shell", "input", "keyevent", str(code)])
+
+    def input_text(self, text):
+        """ADBKeyboard経由の日本語入力"""
+        b64 = base64.b64encode(text.encode("utf-8")).decode("ascii")
+        self._run(["shell", "am", "broadcast", "-a", "ADB_INPUT_B64", "--es", "msg", b64])
+
+    def clear_text(self):
+        self._run(["shell", "am", "broadcast", "-a", "ADB_CLEAR_TEXT"])
+
+    def shell(self, *args):
+        return self._run(["shell"] + list(args)).decode("utf-8", "ignore")
+
+
+# ---------------------------------------------------------------- 画像認識
+class Matcher:
+    def __init__(self, tdir=None):
+        tdir = tdir or TEMPLATE_DIR
+        self.t = {}
+        for name, (roi, thr) in TEMPLATE_SPECS.items():
+            p = os.path.join(tdir, name + ".png")
+            im = cv2.imread(p, cv2.IMREAD_GRAYSCALE)
+            if im is None and name in EMBEDDED_TEMPLATES:     # フォルダに無くても動くよう、後から足した画像は本体に埋め込み
+                im = cv2.imdecode(np.frombuffer(base64.b64decode(EMBEDDED_TEMPLATES[name]), np.uint8), cv2.IMREAD_GRAYSCALE)
+            if im is None:
+                raise FileNotFoundError("テンプレートが見つかりません: " + p)
+            self.t[name] = (im, roi, thr)
+
+    def size(self, name):
+        h, w = self.t[name][0].shape
+        return w, h
+
+    def best(self, gray, name, roi=None):
+        tpl, roi0, _thr = self.t[name]
+        x0, y0, x1, y1 = roi or roi0
+        sub = gray[y0:y1, x0:x1]
+        th, tw = tpl.shape
+        if sub.shape[0] < th or sub.shape[1] < tw:
+            return 0.0, (0, 0)
+        res = cv2.matchTemplate(sub, tpl, cv2.TM_CCOEFF_NORMED)
+        res = np.nan_to_num(res, nan=0.0, posinf=0.0, neginf=0.0)
+        _mn, mx, _ml, loc = cv2.minMaxLoc(res)
+        return float(mx), (x0 + loc[0] + tw // 2, y0 + loc[1] + th // 2)
+
+    def find_orange_ok(self, img, roi=(40, 462, 392, 760)):   # デッキ画面の「一括編成」「育成」(y≈450)は範囲に入れない
+        """色と形で「オレンジの横長ボタン(白い文字入り)」を探す。見つかれば ((x, y), (幅, 高さ)) 。
+        お知らせの大きさや位置、背景が違っても使える"""
+        x0, y0, x1, y1 = roi
+        hsv = cv2.cvtColor(img[y0:y1, x0:x1], cv2.COLOR_BGR2HSV)
+        m = cv2.inRange(hsv, (5, 140, 170), (24, 255, 255))
+        m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+        n, _lab, st, _cen = cv2.connectedComponentsWithStats(m)
+        white = cv2.inRange(hsv, (0, 0, 215), (179, 60, 255))
+        best = None
+        for i in range(1, n):
+            x, y, w, h, a = [int(v) for v in st[i]]
+            if not (70 <= w <= 190 and 26 <= h <= 60 and 1.8 <= w / h <= 4.8):
+                continue
+            if a / float(w * h) < 0.55:
+                continue
+            wr = float((white[y:y + h, x:x + w] > 0).mean())
+            if wr < 0.015:
+                continue
+            sc = a / float(w * h) + wr
+            if best is None or sc > best[0]:
+                best = (sc, (x0 + x + w // 2, y0 + y + h // 2), (w, h))
+        return (best[1], best[2]) if best else None
+
+    def has(self, gray, name):
+        s, pos = self.best(gray, name)
+        return s >= self.t[name][2], pos
+
+    def waiting_slots(self, gray):
+        """2P〜4Pのうち「参加者受付中」の枠の真偽リスト"""
+        thr = self.t["slot_waiting"][2]
+        return [self.best(gray, "slot_waiting", roi)[0] >= thr for roi in SLOT_ROWS]
+
+    def detect(self, gray):
+        """現在の画面名を返す(優先順に判定)"""
+        if self.has(gray, "special_header")[0]:
+            return "special"
+        s_wide = self.best(gray, "ok_wide")[0]
+        s_small = self.best(gray, "ok_small")[0]
+        if s_wide >= self.t["ok_wide"][2] and s_wide >= s_small:
+            return "reward_ok"
+        if s_small >= self.t["ok_small"][2]:
+            return "hint_ok"
+        if self.has(gray, "battle_label")[0]:
+            return "quest"
+        if self.has(gray, "notfound_title")[0]:
+            return "list_empty"
+        if self.has(gray, "disc_text")[0]:
+            return "disconnected"
+        for tname, scr in (("wait_header", "wait"), ("deck_header", "deck"),
+                           ("method_header", "method"), ("playtype_header", "playtype"),
+                           ("list_header", "list"), ("lib_header", "lib"),
+                           ("quest_select", "quest_select"), ("home_multi", "home")):
+            if self.has(gray, tname)[0]:
+                return scr
+        return "unknown"
+
+
+# ---------------------------------------------------------------- 1インスタンスの動作
+KIZUNA_TIMEOUT = 30      # 入れ替えツールの完了を待つ最大秒数
+
+
+def handoff_dir():
+    base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    return os.path.join(base, "shoko_loop", "handoff")
+
+
+class Worker(threading.Thread):
+    def __init__(self, serial, role, settings, matcher, log_cb, status_cb, done_cb):
+        super().__init__(daemon=True)
+        self.serial = serial
+        self.role = role
+        self.monster = (settings.get("monster") or "").strip()
+        self.item_on = bool(settings.get("item_on"))   # 宝箱(お助けアイテム)を使うか
+        self.item_tries = 0
+        self.kz_on = bool(settings.get("kizuna_on"))   # リザルトOK前に下へスクロールして絆メーター確認の合図を出すか
+        self.kz_done = False
+        self.hold_until = 0.0     # スマホから手で操作している間は、自動操作を止める(この時刻まで)
+        self.stuck_s = int(settings.get("stuck_min", 10) or 0) * 60   # 同じ画面で止まったら停止する秒数(0=無効)
+        self.stuck_fired = False
+        self.stuck_cb = None      # (serial, 画面名, 秒数, 画像) -> None
+        self.rotate_n = int(settings.get("rotate_n", 0) or 0)       # N周ごとにホスト交代(0=しない)
+        self.rotate_cb = None     # (serial) -> 交代を開始したらTrue
+        self.coords = dict(DEFAULT_COORDS)
+        for k, v in (settings.get("coords") or {}).items():
+            if k in self.coords:
+                self.coords[k] = tuple(v)
+        self.dev = Device(settings.get("adb") or "adb", serial)
+        self.m = matcher
+        self.log_cb, self.status_cb, self.done_cb = log_cb, status_cb, done_cb
+        self.stop_ev = threading.Event()
+        # 状態
+        self.lap = 0
+        self.sc_ok = False        # ショートカットを使ってよいか(今のクエストを1回周回した後だけTrue)
+        self.quest_seen = False
+        self.need_home = (role == ROLE_HOST)   # 新しい周回の開始時、ホストは最初に1度ホームへ戻る
+        self.last_scr = None
+        self.since = time.time()
+        self.warned = False
+        self.joined_prev = None
+        self.lib_tries = 0
+        self.list_phase = 0
+        self.last_unknown_tap = 0.0
+        self.orange_prev = None   # 不明な画面で見えたオレンジのボタンの位置(前回)
+        self.deck_miss = 0        # デッキ画面で出撃ボタンが見つからなかった回数
+        self.sc_wait = 0          # 周回後、ショートカット表示を待った回数
+        self.pause = 0.35         # 1ループごとの待ち(受付中のホストだけ短くする)
+        self.zero_since = None    # 「参加者受付中」が全部消えた時刻
+        self.start_delay = 1.4
+        self.last_img = None      # 直近のスクショ(スマホ表示用)
+        # 「クエスト中だけ自動」モード(その他タブ): クエストに入ったのを確認してから、ホームに戻るまでだけ操作する
+        self.quest_only = False
+        self.qo_mode = "quest"    # どの周回機能か(QO_MODES)
+        self.qo_active = False    # クエストに入ったのを確認済みか
+        self.qo_count = 0         # ホームに戻れた回数
+        self.last_img_ts = 0.0
+
+    # -- ユーティリティ
+    def log(self, msg):
+        self.log_cb(self.serial, msg)
+
+    def set_status(self, text):
+        self.status_cb(self.serial, "%s | %d周 | %s" % (self.role, self.lap, text))
+
+    def sleep(self, sec):
+        """待ち時間。毎回少しだけばらつかせる"""
+        if sec > 0:
+            sec = sec * random.uniform(0.9, 1.3)
+        self.stop_ev.wait(sec)
+
+    def wait_change(self, scr, maxsec):
+        """タップのあと、画面が変わるまで小刻みに確認する(変わったらすぐ次へ。最大maxsec秒)"""
+        t0 = time.time()
+        self.stop_ev.wait(0.22)
+        while time.time() - t0 < maxsec and not self.stop_ev.is_set():
+            try:
+                img = self.dev.screenshot()
+            except AdbError:
+                return
+            self.last_img, self.last_img_ts = img, time.time()
+            if self.m.detect(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)) != scr:
+                return
+            self.stop_ev.wait(0.12)
+
+    def tap(self, key):
+        """登録座標のボタンを、ボタンの範囲内でばらつかせてタップ"""
+        x, y = self.coords[key]
+        jx, jy = DEFAULT_JITTER.get(key, (3, 3))
+        self.dev.tap(x + random.randint(-jx, jx), y + random.randint(-jy, jy))
+
+    def tap_tpl(self, name, pos, frac=0.32):
+        """画像認識で見つけたボタンを、ボタンの範囲内でばらつかせてタップ"""
+        tw, th = self.m.size(name)
+        x = pos[0] + random.uniform(-tw * frac, tw * frac)
+        y = pos[1] + random.uniform(-th * frac, th * frac)
+        self.dev.tap(x, y)
+
+    def save_debug(self, img, tag):
+        try:
+            os.makedirs(DEBUG_DIR, exist_ok=True)
+            fn = "%s_%s_%s.png" % (datetime.datetime.now().strftime("%H%M%S"),
+                                   self.serial.replace(":", "-"), tag)
+            cv2.imwrite(os.path.join(DEBUG_DIR, fn), img)
+            return fn
+        except Exception:
+            return None
+
+    # -- メインループ
+    def run(self):
+        self.log("開始 (%s)" % self.role)
+        if self.role == ROLE_HOST and activate_adbkeyboard_if_installed(self.dev):
+            self.log("ADBKeyboardを有効化(停止すると通常のキーボードに戻ります)")
+        try:
+            while not self.stop_ev.is_set():
+                if time.time() < self.hold_until:      # 手動操作中は自動操作を休む(止まり検知も進めない)
+                    self.since = time.time()
+                    self.stop_ev.wait(0.3)
+                    continue
+                try:
+                    self.step()
+                except AdbError as e:
+                    self.log("ADBエラー: %s (2秒後に再試行)" % e)
+                    self.set_status("ADBエラー")
+                    self.sleep(2)
+                except Exception:
+                    self.log("想定外のエラー:\n" + traceback.format_exc())
+                    self.sleep(2)
+                self.sleep(self.pause)
+                self.check_stuck()
+        finally:
+            if self.role == ROLE_HOST:      # 合言葉などを手で入力できるよう、停止時は通常のキーボードへ戻す
+                try:
+                    restore_normal_ime(self.dev.adb, self.serial, lambda s, m: self.log(m))
+                except Exception:
+                    pass
+            self.log("停止")
+            self.done_cb(self.serial)
+
+    def check_stuck(self):
+        if not self.stuck_s or self.stuck_fired or self.stop_ev.is_set():
+            return
+        idle = time.time() - self.since
+        if idle > self.stuck_s:
+            self.stuck_fired = True
+            name = SCREEN_NAMES.get(self.last_scr, "不明")
+            self.log("同じ画面(%s)で%d分以上止まっています → 停止して通知" % (name, int(idle // 60)))
+            if self.stuck_cb:
+                try:
+                    self.stuck_cb(self.serial, name, idle, self.last_img)
+                except Exception:
+                    pass
+
+    def step(self):
+        self.pause = 0.35
+        img = self.dev.screenshot()
+        self.last_img, self.last_img_ts = img, time.time()
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        scr = self.m.detect(gray)
+        now = time.time()
+        if scr != self.last_scr:
+            self.last_scr = scr
+            self.since = now
+            if scr != "reward_ok":
+                self.kz_done = False
+            self.warned = False
+            if scr != "quest":
+                self.log("画面: " + SCREEN_NAMES[scr])
+        elif (now - self.since > 90 and scr not in ("quest", "wait")
+              and not self.warned):
+            fn = self.save_debug(img, "stuck_" + scr)
+            self.log("同じ画面が90秒続いています(%s) debug/%s" % (SCREEN_NAMES[scr], fn))
+            self.warned = True
+
+        if self.quest_only:
+            return self.step_quest_only(img, gray, scr)
+        if self.need_home and self.role == ROLE_HOST:
+            if scr == "home":
+                self.need_home = False
+            elif scr in ("wait", "deck", "method", "playtype", "lib", "quest_select",
+                         "list", "list_empty", "disconnected", "unknown"):
+                self.need_home = False
+                self.set_status("最初にホームへ戻ります")
+                self.log("開始前の画面からホームへ戻る")
+                self.tap("home_tab")
+                self.sleep(1.8)
+                return
+        handler = getattr(self, "on_" + scr)
+        handler(img, gray)
+
+    def step_quest_only(self, img, gray, scr):
+        """「その他」タブの周回機能。停止ボタンを押すまで続ける"""
+        mode = self.qo_mode
+        if mode == "reward":                          # クリア後のOKだけ
+            if scr in ("hint_ok", "special", "reward_ok"):
+                getattr(self, "on_" + scr)(img, gray)
+                self.set_status("OKだけ自動: " + SCREEN_NAMES[scr])
+            else:
+                self.since = time.time()
+                self.set_status("OKだけ自動: クリア画面を待っています")
+                self.pause = 0.5
+            return
+        if mode == "join":                            # ホームのマルチ参加だけ
+            if scr == "home":
+                self.on_home(img, gray)
+                self.set_status("マルチ参加だけ自動: 参加を押しました")
+            else:
+                self.since = time.time()
+                self.set_status("マルチ参加だけ自動: ホームを待っています")
+                self.pause = 0.5
+            return
+        # quest: クエスト中のランダム操作 → OK → 報酬 → ホームに戻る。ホームに戻ったら、次のクエストに入るまで待つ
+        if not self.qo_active:
+            self.since = time.time()          # 待っている間は「止まっている」扱いにしない
+            if scr in ("quest", "hint_ok", "special", "reward_ok"):
+                self.qo_active = True
+                self.log("クエストに入ったのを確認 → 自動操作を開始")
+            else:
+                self.set_status("クエスト突入待ち%s(入るまでは手で操作)" % (("・%d回完了" % self.qo_count) if self.qo_count else ""))
+                self.pause = 0.5
+                return
+        if scr == "home":
+            self.qo_active = False
+            self.qo_count += 1
+            self.log("ホームに戻りました(%d回完了) → 次のクエスト待ち" % self.qo_count)
+            self.set_status("%d回完了 → 次のクエスト待ち" % self.qo_count)
+            self.sleep(1.0)
+            return
+        if scr in ("quest", "hint_ok", "special", "reward_ok", "unknown"):
+            getattr(self, "on_" + scr)(img, gray)
+            self.set_status("自動中: " + SCREEN_NAMES[scr])
+        else:
+            self.set_status("自動中: %s(何もしません)" % SCREEN_NAMES[scr])
+            self.sleep(0.6)
+
+    # -- 共通の画面
+    def change_monster(self, name):
+        name = (name or "").strip()
+        if name != self.monster:
+            self.monster = name
+            self.sc_ok = False       # クエストが変わったので、次の1周は検索から
+            self.need_home = (self.role == ROLE_HOST)   # 受付待ち等で止まっていてもホームへ戻す
+            self.log("周回クエスト変更: 次は検索から")
+
+    def on_home(self, img, gray):
+        if self.quest_seen:
+            self.lap += 1
+            self.quest_seen = False
+            self.log("%d周完了" % self.lap)
+            self.sc_ok = True
+        self.lib_tries = 0
+        if (self.role == ROLE_HOST and self.rotate_n > 0 and self.lap >= self.rotate_n
+                and self.rotate_cb and not self.stop_ev.is_set()):
+            self.log("%d周完了 → ホスト交代" % self.lap)
+            if self.rotate_cb(self.serial):
+                self.stop_ev.set()
+                return
+        if self.role == ROLE_HOST:
+            sc_score, sc_pos = self.m.best(gray, "home_shortcut")
+            if not self.sc_ok:
+                # 1周目(クエストを切り替えた直後も)は、前のショートカットが残っていても使わず必ず検索から
+                self.sc_wait = 0
+                self.set_status("ホーム → クエスト選択へ(1周目)")
+                self.tap("home_quest_btn")
+            elif sc_score >= self.m.t["home_shortcut"][2]:
+                # オレンジの「SHORT CUT」部分がショートカットボタン(下の「クエスト」文字はクエスト選択へ行く)
+                self.sc_wait = 0
+                self.set_status("ホーム → ショートカット")
+                self.tap_tpl("home_shortcut", sc_pos, frac=0.3)
+            elif self.sc_wait < 6:
+                self.sc_wait += 1          # 周回後はショートカット表示が少し遅れることがあるので待つ
+                self.set_status("ホーム: ショートカット表示待ち")
+                self.sleep(0.6)
+                return
+            else:
+                self.sc_wait = 0
+                self.set_status("ホーム → クエスト選択へ")
+                self.tap("home_quest_btn")
+        else:
+            self.set_status("ホーム → マルチ参加")
+            sc, pos = self.m.best(gray, "home_multi")      # 「マルチ参加」の文字の位置を画像で探して、その文字を押す
+            if sc >= self.m.t["home_multi"][2]:
+                tw, th = self.m.size("home_multi")
+                self.dev.tap(pos[0] + random.uniform(-tw * 0.22, tw * 0.22), pos[1] + random.uniform(-th * 0.2, th * 0.2))
+            else:
+                self.tap("home_multi_join")
+        self.sleep(1.6)
+
+    @staticmethod
+    def item_frame_score(img):
+        """宝箱スロットの左右・下辺にあるオレンジ枠(選択中の点滅)のピクセル数"""
+        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+        tot = 0
+        for x0, y0, x1, y1 in ((26, 528, 40, 584), (80, 528, 94, 584), (30, 578, 90, 590)):
+            s = hsv[y0:y1, x0:x1]
+            m = (s[..., 0] >= 5) & (s[..., 0] <= 20) & (s[..., 1] > 170) & (s[..., 2] > 190)
+            tot += int(m.sum())
+        return tot
+
+    def item_selected(self, img):
+        """点滅しているので、少し間を空けて数回見て、1回でもオレンジ枠が見えれば「選択中」"""
+        for i in range(4):
+            if self.item_frame_score(img) >= 150:
+                return True
+            if i < 3:
+                self.sleep(0.2)
+                img = self.dev.screenshot()
+        return False
+
+    def on_deck(self, img, gray):
+        if self.role == ROLE_HOST and self.item_tries < 4:
+            sel = self.item_selected(img)
+            if sel != self.item_on:
+                self.item_tries += 1
+                self.set_status("宝箱アイテム: " + ("選択する" if self.item_on else "解除する"))
+                self.log("宝箱アイテムを%s" % ("選択" if self.item_on else "解除"))
+                self.tap("deck_item")
+                self.sleep(0.6)
+                return
+            self.item_tries = 0
+        elif self.role == ROLE_HOST:
+            self.log("宝箱アイテムの状態が変わりません。そのまま出撃します")
+            self.item_tries = 0
+        ok, pos = self.m.has(gray, "sortie_btn")
+        if not ok:
+            # 出撃ボタンが見えない(画面が動いている最中など)。すぐに決め打ちで押さず、数回見直してから初めて決め打ち
+            self.deck_miss += 1
+            if self.deck_miss < 6:
+                self.set_status("出撃ボタンを探しています")
+                self.sleep(0.4)
+                return
+            self.deck_miss = 0
+            self.tap("host_sortie_default" if self.role == ROLE_HOST else "guest_sortie_default")
+            self.set_status("出撃(位置固定)")
+            self.sleep(1.5)
+            return
+        self.deck_miss = 0
+        # 画面の切り替わりの途中で撮った画像だと、位置がずれて「一括編成」を押してしまう。
+        # 少し待ってもう一度撮り、位置が動いていなければ押す
+        self.stop_ev.wait(0.3)
+        try:
+            img2 = self.dev.screenshot()
+        except AdbError:
+            return
+        g2 = cv2.cvtColor(img2, cv2.COLOR_BGR2GRAY)
+        ok2, pos2 = self.m.has(g2, "sortie_btn")
+        if not ok2 or abs(pos2[0] - pos[0]) > 3 or abs(pos2[1] - pos[1]) > 3:
+            self.set_status("デッキ画面が動いています。待ちます")
+            return
+        self.tap_tpl("sortie_btn", pos2, frac=0.22)
+        self.set_status("出撃")
+        self.sleep(1.5)
+
+    def set_item(self, on):
+        self.item_on = bool(on)
+
+    def on_wait(self, img, gray):
+        slots = self.m.waiting_slots(gray)
+        remain = sum(slots)
+        joined = 3 - remain
+        if joined != self.joined_prev:
+            self.log("参加者 %d/3 (残り%d枠)" % (joined, remain))
+            self.joined_prev = joined
+        if self.role != ROLE_HOST:
+            self.set_status("受付中: ホストのスタート待ち")
+            self.sleep(0.8)
+            return
+        self.set_status("受付中: 参加 %d/3" % joined)
+        self.pause = 0.05      # 全員揃いを素早く検知するため、このループは待ちを入れない
+        # スタートボタンは点滅・伸縮するので画像認識に頼らず、全員揃いの1秒後に固定位置をタップ
+        if remain == 0:
+            now = time.time()
+            if self.zero_since is None:
+                self.zero_since = now
+                self.start_delay = random.uniform(0.95, 1.15)
+                self.log("全員揃い → 約1秒後にスタート")
+            elif now - self.zero_since >= self.start_delay:
+                self.log("スタート")
+                self.tap("host_start_default")
+                self.zero_since = None
+                self.joined_prev = None
+                self.pause = 0.35
+                self.sleep(3)
+        else:
+            self.zero_since = None
+
+    def on_quest(self, img, gray):
+        self.quest_seen = True
+        self.set_status("クエスト中")
+        x0, y0, x1, y1 = self.coords["drag_area"]
+        x1s = random.randint(x0, x1)
+        y1s = random.randint(y0, y1)
+        ang = random.uniform(0, 2 * math.pi)
+        length = random.uniform(90, 230)
+        x2 = min(max(x1s + math.cos(ang) * length, x0), x1)
+        y2 = min(max(y1s + math.sin(ang) * length, y0), y1)
+        self.dev.swipe(x1s, y1s, x2, y2, random.randint(120, 280))
+        self.sleep(random.uniform(0.25, 0.6))
+
+    def on_hint_ok(self, img, gray):
+        self.quest_seen = True
+        _s, pos = self.m.best(gray, "ok_small")
+        self.set_status("クリア → OK")
+        self.tap_tpl("ok_small", pos)
+        self.wait_change("hint_ok", 1.2)
+
+    def on_special(self, img, gray):
+        self.quest_seen = True
+        self.set_status("スペシャル報酬")
+        self.tap("special_tap")
+        self.wait_change("special", 1.0)
+
+    def on_reward_ok(self, img, gray):
+        self.quest_seen = True
+        if self.kz_on and not self.kz_done:
+            self.kz_done = True
+            self.kizuna_handoff()
+            return
+        _s, pos = self.m.best(gray, "ok_wide")
+        self.set_status("報酬一覧 → OK")
+        self.tap_tpl("ok_wide", pos)
+        self.wait_change("reward_ok", 1.5)
+
+    def kizuna_handoff(self):
+        """OKを押す前に下までスクロールし、入れ替えツールへ「スクロール済み」の合図を出して、完了を待つ"""
+        self.set_status("絆メーター確認: スクロール")
+        x = 216 + random.randint(-12, 12)
+        self.dev.swipe(x, 680, x, 66, random.randint(350, 500))    # 縦幅の約8割
+        self.sleep(1.0)                                            # メーターのアニメーションが落ち着くのを待つ
+        if self.stop_ev.is_set():
+            return
+        d = handoff_dir()
+        safe = re.sub(r"[^A-Za-z0-9._-]", "_", self.serial)
+        req = os.path.join(d, safe + ".request.json")
+        done = os.path.join(d, safe + ".done")
+        try:
+            os.makedirs(d, exist_ok=True)
+            for f in (done, req):
+                try:
+                    os.remove(f)
+                except OSError:
+                    pass
+            tmp = req + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"serial": self.serial, "lap": self.lap + 1, "role": self.role,
+                           "state": "scrolled", "time": time.time()}, f, ensure_ascii=False)
+            os.replace(tmp, req)
+        except OSError as e:
+            self.log("絆メーター: 合図を書けませんでした(%s)" % e)
+            return
+        self.log("絆メーター確認の合図を出しました。完了待ち")
+        self.set_status("絆メーター確認待ち")
+        t0 = time.time()
+        ok = False
+        while time.time() - t0 < KIZUNA_TIMEOUT and not self.stop_ev.is_set():
+            if os.path.exists(done):
+                ok = True
+                break
+            self.stop_ev.wait(0.3)
+        for f in (done, req):
+            try:
+                os.remove(f)
+            except OSError:
+                pass
+        if ok:
+            self.log("絆メーター確認 完了(%.1f秒)" % (time.time() - t0))
+        elif not self.stop_ev.is_set():
+            self.log("絆メーター確認の完了が%d秒来ないため、そのままOKへ進みます" % KIZUNA_TIMEOUT)
+
+    def set_kizuna(self, on):
+        self.kz_on = bool(on)
+
+    def on_unknown(self, img, gray):
+        self.set_status("不明な画面(演出/読込中)")
+        found = self.m.find_orange_ok(img)       # 認識できないOKボタンでも、色と形で見つけて押す
+        prev, self.orange_prev = self.orange_prev, (found[0] if found else None)
+        # 画面の切り替わり中に誤って押さないよう、同じ位置に2回続けて見え、かつ不明な画面が1.5秒以上続いたときだけ押す
+        if (found and prev and abs(prev[0] - found[0][0]) <= 3 and abs(prev[1] - found[0][1]) <= 3
+                and time.time() - self.since > 1.5):
+            (fx, fy), (fw, fh) = found
+            self.log("OKボタンを色で見つけて押す")
+            self.dev.tap(fx + random.uniform(-fw * 0.2, fw * 0.2), fy + random.uniform(-fh * 0.2, fh * 0.2))
+            self.wait_change("unknown", 1.2)
+            return
+        now = time.time()
+        # 画面の切り替わり中(出てから1.2秒未満)は何も押さない。ボタンが動いている最中の誤タップを防ぐ
+        if now - self.since > 1.2 and now - self.last_unknown_tap > 2.5:
+            self.last_unknown_tap = now
+            self.tap("unknown_tap")
+        self.sleep(0.5)
+
+    # -- ホスト専用の画面
+    def on_quest_select(self, img, gray):
+        if self.role != ROLE_HOST:
+            return self.unexpected(img)
+        self.set_status("クエスト選択 → 追憶の書庫")
+        self.tap("shoko_icon")
+        self.sleep(1.8)
+
+    def on_lib(self, img, gray):
+        if self.role != ROLE_HOST:
+            return self.unexpected(img)
+        if not self.monster:
+            self.set_status("モンスター名が未入力です")
+            self.log("モンスター名が未入力のため書庫で待機中(入力して開始し直してください)")
+            self.sleep(3)
+            return
+        self.lib_tries += 1
+        self.set_status("書庫: 「%s」を検索 (%d回目)" % (self.monster, self.lib_tries))
+        self.tap("search_box")
+        self.sleep(0.8)
+        try:
+            self.dev.clear_text()
+            self.sleep(0.2)
+            self.dev.input_text(self.monster)
+        except AdbError as e:
+            self.log("文字入力に失敗: %s (ADBKeyboardの設定を確認)" % e)
+        self.sleep(0.6)
+        self.dev.keyevent(66)  # Enter
+        self.sleep(1.2)
+        if self.lib_tries <= 1:
+            fn = self.save_debug(self.dev.screenshot(), "after_search")
+            self.log("検索後の画面を保存: debug/%s" % fn)
+        self.tap("first_result")
+        self.sleep(1.3)
+        self.tap("diff_top_row")
+        self.sleep(1.8)
+        if self.lib_tries >= 4:
+            fn = self.save_debug(self.dev.screenshot(), "lib_fail")
+            self.log("書庫から進めません。debug/%s を確認してください" % fn)
+            self.sleep(5)
+
+    def on_playtype(self, img, gray):
+        if self.role != ROLE_HOST:
+            return self.unexpected(img)
+        self.set_status("マルチ募集")
+        self.tap("playtype_multi")
+        self.sleep(1.4)
+
+    def on_method(self, img, gray):
+        if self.role != ROLE_HOST:
+            return self.unexpected(img)
+        self.set_status("みんなと")
+        self.tap("method_minna")
+        self.sleep(1.4)
+
+    # -- ゲスト専用の画面
+    def on_list(self, img, gray):
+        if self.role != ROLE_GUEST:
+            return self.unexpected(img)
+        if self.list_phase == 0:
+            self.set_status("募集リスト: 参加を試行")
+            self.tap("recruit_first_card")
+            self.list_phase = 1
+            self.sleep(1.6)
+        else:
+            self.set_status("募集リスト: 再検索")
+            self.tap("recruit_refresh")
+            self.list_phase = 0
+            self.sleep(2.0)
+
+    def on_list_empty(self, img, gray):
+        """「募集が見つかりません」→ 再検索を押す"""
+        if self.role != ROLE_GUEST:
+            return self.unexpected(img)
+        self.set_status("募集なし → 再検索")
+        s, pos = self.m.best(gray, "notfound_refresh")
+        if s >= self.m.t["notfound_refresh"][2]:
+            self.tap_tpl("notfound_refresh", pos)
+        else:
+            self.tap("notfound_refresh")
+        self.list_phase = 0
+        self.sleep(2.2)
+
+    def on_disconnected(self, img, gray):
+        """ホストがホームに戻って「接続が切れました」→ 再検索を押す"""
+        if self.role != ROLE_GUEST:
+            return self.unexpected(img)
+        self.set_status("接続切れ → 再検索")
+        s, pos = self.m.best(gray, "disc_refresh")
+        if s >= self.m.t["disc_refresh"][2]:
+            self.tap_tpl("disc_refresh", pos)
+        else:
+            self.tap("disc_refresh")
+        self.list_phase = 0
+        self.joined_prev = None
+        self.sleep(2.0)
+
+    def unexpected(self, img):
+        self.set_status("役割に合わない画面です")
+        now = time.time()
+        if now - self.since > 20 and not self.warned:
+            fn = self.save_debug(img, "unexpected")
+            self.log("役割と合わない画面で停止中 debug/%s" % fn)
+            self.warned = True
+        self.sleep(1.0)
+
+
+# ---------------------------------------------------------------- クエスト一覧(GameWith)
+class _QuestParser(HTMLParser):
+    """GameWithの一覧ページ(属性の大見出し → 難易度の小見出し → モンスター名リンク)を読む"""
+
+    BAD_WORDS = ("攻略", "はこちら", "一覧", "評価", "ランキング", "まとめ", "クエスト",
+                 "詳細", "最新", "おすすめ", "ページ", "TOP", "トップ")
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.out = []
+        self.attr = None
+        self.diff = None
+        self.skip = 0
+        self.in_head = False
+        self.head_buf = []
+        self.in_a = False
+        self.a_buf = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style", "noscript"):
+            self.skip += 1
+        elif tag in ("h1", "h2", "h3", "h4", "h5"):
+            self.in_head = True
+            self.head_buf = []
+        elif tag == "a":
+            self.in_a = True
+            self.a_buf = []
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style", "noscript"):
+            self.skip = max(0, self.skip - 1)
+        elif tag in ("h1", "h2", "h3", "h4", "h5") and self.in_head:
+            self.in_head = False
+            self._heading("".join(self.head_buf))
+        elif tag == "a" and self.in_a:
+            self.in_a = False
+            self._anchor("".join(self.a_buf))
+
+    def handle_data(self, data):
+        if self.skip:
+            return
+        if self.in_head:
+            self.head_buf.append(data)
+        if self.in_a:
+            self.a_buf.append(data)
+
+    @staticmethod
+    def _norm(t):
+        return re.sub(r"\s+", " ", t).strip()
+
+    def _heading(self, text):
+        t = self._norm(text)
+        if not t or len(t) > 40:
+            return
+        m = re.search(r"(火|水|木|光|闇)属性", t)
+        d = next((x for x in DIFF_ORDER if x in t), None)
+        if m:
+            self.attr = m.group(1)
+        self.diff = d  # 難易度の語が無い見出しでは、いったん難易度をリセット(フッター等の誤取得防止)
+
+    def _anchor(self, text):
+        t = self._norm(text)
+        if not (self.attr and self.diff):
+            return
+        if not t or len(t) > 24:
+            return
+        if any(w in t for w in self.BAD_WORDS):
+            return
+        if re.search(r"[【】\[\]·|]", t):
+            return
+        self.out.append({"monster": t, "attr": self.attr, "diff": self.diff})
+
+
+def parse_gamewith_html(html):
+    p = _QuestParser()
+    p.feed(html)
+    seen, res = set(), []
+    for q in p.out:
+        key = (q["monster"], q["attr"], q["diff"])
+        if key not in seen:
+            seen.add(key)
+            res.append(q)
+    return res
+
+
+def fetch_gamewith(url=GW_URL):
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/120.0 Safari/537.36",
+        "Accept-Language": "ja,en;q=0.8"})
+    with urllib.request.urlopen(req, timeout=40) as r:
+        raw = r.read()
+    html = raw.decode("utf-8", "replace")
+    try:  # 構造確認用に生HTMLを保存しておく
+        os.makedirs(DEBUG_DIR, exist_ok=True)
+        with open(os.path.join(DEBUG_DIR, "gamewith_page.html"), "w", encoding="utf-8") as f:
+            f.write(html)
+    except Exception:
+        pass
+    return parse_gamewith_html(html)
+
+
+def load_quests():
+    """quests.json(取得分) + quests.csv(手動追加分)を合わせて返す"""
+    res, seen = [], set()
+
+    def add(m, a, d):
+        m, a, d = (m or "").strip(), (a or "").strip(), (d or "").strip()
+        if not m:
+            return
+        key = (m, a, d)
+        if key not in seen:
+            seen.add(key)
+            res.append({"monster": m, "attr": a, "diff": d})
+
+    try:
+        with open(QUESTS_JSON, "r", encoding="utf-8") as f:
+            for q in json.load(f).get("quests", []):
+                add(q.get("monster"), q.get("attr"), q.get("diff"))
+    except Exception:
+        pass
+    try:
+        with open(QUESTS_CSV, "r", encoding="utf-8-sig", newline="") as f:
+            for i, row in enumerate(csv.reader(f)):
+                if not row:
+                    continue
+                if i == 0 and row[0].strip() in ("モンスター名", "monster"):
+                    continue
+                row = (row + ["", "", ""])[:3]
+                add(row[0], row[1].replace("属性", ""), row[2])
+    except Exception:
+        pass
+    return res
+
+
+def save_quests(quests):
+    data = {"updated": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"), "source": GW_URL,
+            "quests": quests}
+    with open(QUESTS_JSON, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+
+
+def quests_updated_str():
+    try:
+        with open(QUESTS_JSON, "r", encoding="utf-8") as f:
+            return json.load(f).get("updated", "")
+    except Exception:
+        return ""
+
+
+def sort_quests(qs):
+    def key(q):
+        di = DIFF_ORDER.index(q["diff"]) if q["diff"] in DIFF_ORDER else 99
+        ai = ATTRS.index(q["attr"]) if q["attr"] in ATTRS else 99
+        return (di, ai, q["monster"])
+    return sorted(qs, key=key)
+
+
+# ---------------------------------------------------------------- 設定の保存/読込
+def default_config():
+    return {
+        "adb": DEFAULT_ADB,
+        "monster": "",
+        "pick": {},
+        "instances": [
+            {"serial": "emulator-5554", "role": ROLE_HOST},
+            {"serial": "emulator-5556", "role": ROLE_GUEST},
+            {"serial": "emulator-5558", "role": ROLE_GUEST},
+        ],
+        "coords": {},
+        "key": "",
+        "allow_lan": False,
+        "last_view": "normal",
+        "item_on": False,
+        "kizuna_on": False,
+        "qo_mode": "quest",
+        "auto_update": True,
+        "mini_pos": None,
+        "rotate_n": 5,
+        "stuck_min": 10,
+        "discord_url": "",
+        "bot_token": "",
+        "bot_channel": "",
+        "bot_owner": "",
+        "bot_panel": "",
+    }
+
+
+def load_config():
+    cfg = default_config()
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        for k in cfg:
+            if k in data:
+                cfg[k] = data[k]
+    except Exception:
+        pass
+    if (cfg.get("adb") or "").strip().lower() in ("", "adb"):
+        cfg["adb"] = DEFAULT_ADB      # 旧版の既定値(adb)はLDPlayerのadbに置き換え
+    return cfg
+
+
+def save_config(cfg):
+    try:
+        data = {k: v for k, v in cfg.items() if k not in ("discord_url", "bot_token")}      # Webhook URLは設定ファイルに残さない(ユーザー領域のstate.jsonのみ)
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------- Discord通知
+def discord_notify(url, text, images=None):
+    """Discord Webhookに送る(images: [(ファイル名, JPEGバイト列)])。成功でTrue"""
+    ok_host = ("https://discord.com/api/webhooks/", "https://discordapp.com/api/webhooks/")
+    if not url or not url.startswith(ok_host):
+        return False
+    try:
+        payload = json.dumps({"content": text[:1900]}, ensure_ascii=False)
+        if images:
+            b = "----shoko" + secrets.token_hex(8)
+            parts = [("--%s\r\nContent-Disposition: form-data; name=\"payload_json\"\r\n"
+                      "Content-Type: application/json\r\n\r\n%s\r\n" % (b, payload)).encode("utf-8")]
+            for i, (fn, data) in enumerate(images[:4]):
+                parts.append(("--%s\r\nContent-Disposition: form-data; name=\"files[%d]\"; filename=\"%s\"\r\n"
+                              "Content-Type: image/jpeg\r\n\r\n" % (b, i, fn)).encode("utf-8") + data + b"\r\n")
+            parts.append(("--%s--\r\n" % b).encode("utf-8"))
+            body = b"".join(parts)
+            ctype = "multipart/form-data; boundary=" + b
+        else:
+            body = payload.encode("utf-8")
+            ctype = "application/json"
+        req = urllib.request.Request(url, data=body, headers={"Content-Type": ctype, "User-Agent": "shoko-loop/3"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return 200 <= r.status < 300
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------- ADBKeyboard設定
+def restore_normal_ime(adb, serial, log):
+    """ADBKeyboard以外のキーボード(通常入力用)に戻す。合言葉の入力など、手で文字を打つ時用"""
+    dev = Device(adb, serial)
+    try:
+        ids = [x.strip() for x in dev.shell("ime", "list", "-s").splitlines() if x.strip()]
+        others = [x for x in ids if "adbkeyboard" not in x.lower()]
+        if not others:
+            log(serial, "通常のキーボードが見つかりません")
+            return False
+        pref = [x for x in others if "latin" in x.lower() or "gboard" in x.lower() or "inputmethod" in x.lower()]
+        ime = (pref or others)[0]
+        dev.shell("ime", "enable", ime)
+        dev.shell("ime", "set", ime)
+        log(serial, "通常のキーボードに戻しました")
+        return True
+    except AdbError as e:
+        log(serial, "キーボード切替に失敗: %s" % e)
+        return False
+
+
+def activate_adbkeyboard_if_installed(dev):
+    try:
+        if ADBKB_PKG in dev.shell("pm", "list", "packages", ADBKB_PKG):
+            dev.shell("ime", "enable", ADBKB_IME)
+            dev.shell("ime", "set", ADBKB_IME)
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def setup_adbkeyboard(adb, serial, log):
+    dev = Device(adb, serial)
+    cands = []
+    for d in (BASE_DIR, BUNDLE_DIR, os.path.dirname(BASE_DIR), os.path.dirname(os.path.dirname(BASE_DIR)), os.getcwd()):
+        p = os.path.join(d, "ADBKeyboard.apk")
+        if p not in cands:
+            cands.append(p)
+    apk = next((p for p in cands if os.path.exists(p)), cands[0])
+    try:
+        have = ADBKB_PKG in dev.shell("pm", "list", "packages", ADBKB_PKG)
+        if not have:
+            if not os.path.exists(apk):  # 見つからない
+                log(serial, "ADBKeyboard.apk が見つかりません。次のどこかに置いて再実行してください: " + " / ".join(os.path.dirname(p) for p in cands[:3]))
+                return False
+            out = dev._run(["install", "-r", apk], timeout=120).decode("utf-8", "ignore").strip()
+            log(serial, "インストール: " + out.replace("\n", " "))
+        dev.shell("ime", "enable", ADBKB_IME)
+        dev.shell("ime", "set", ADBKB_IME)
+        log(serial, "ADBKeyboardを有効化しました")
+        return True
+    except AdbError as e:
+        log(serial, "ADBKeyboard設定に失敗: %s" % e)
+        return False
+
+
+# ---------------------------------------------------------------- ミニ表示(枠なし・常に手前の小さな窓)
+# データ入れ替えツールのミニ表示と同じ作り。tkinterが使えないときは、ブラウザ版のミニ表示にもどる。
+try:
+    import tkinter as tk
+    NATIVE_MINI_OK = True
+except Exception:                      # tkinterが入っていない環境
+    tk = None
+    NATIVE_MINI_OK = False
+
+MINI_FONT = "Yu Gothic UI"
+MINI_SIZE = 0.9          # ミニ表示全体の大きさ(1.0で前の大きさ)
+MC = {"card": "#e9e9e9", "line": "#c9c9c9", "text": "#111111", "sub": "#6e6e6e", "muted": "#9c9c9c",
+      "acc": "#111111", "acc_h": "#333333", "ok": "#111111",
+      "gray": "#ffffff", "gray_h": "#f4f4f4", "field": "#ffffff",
+      "cellbtn": "#ececec", "cellbtn_h": "#dddddd",
+      "inst": ["#111111", "#4a4a4a", "#7a7a7a"]}      # 白・黒・グレー(濃さの違いで使い分ける)
+
+_IMG = {}            # 描いた丸い図形の使い回し(Tkの窓ごとに作り直す)
+
+
+def _bgr(h):
+    return (int(h[5:7], 16), int(h[3:5], 16), int(h[1:3], 16))
+
+
+def rr_img(w, h, r, fill, bg, border="", bw=0):
+    """なめらか(アンチエイリアス)な角丸の図形を画像にして返す。cv2が無ければNone"""
+    key = (w, h, r, fill, bg, border, bw)
+    if key in _IMG:
+        return _IMG[key]
+    try:
+        import base64 as _b64
+        k = 4
+        img = np.zeros((h * k, w * k, 3), np.uint8)
+        img[:] = _bgr(bg)
+
+        def rrect(x1, y1, x2, y2, rad, col):
+            rad = max(0, min(rad, (x2 - x1) // 2, (y2 - y1) // 2))
+            cv2.rectangle(img, (x1 + rad, y1), (x2 - rad, y2), col, -1)
+            cv2.rectangle(img, (x1, y1 + rad), (x2, y2 - rad), col, -1)
+            for cx, cy in ((x1 + rad, y1 + rad), (x2 - rad, y1 + rad), (x1 + rad, y2 - rad), (x2 - rad, y2 - rad)):
+                cv2.circle(img, (cx, cy), rad, col, -1, cv2.LINE_8)
+        if border and bw:
+            rrect(0, 0, w * k - 1, h * k - 1, r * k, _bgr(border))
+            rrect(bw * k, bw * k, w * k - 1 - bw * k, h * k - 1 - bw * k, max(1, r - bw) * k, _bgr(fill))
+        else:
+            rrect(0, 0, w * k - 1, h * k - 1, r * k, _bgr(fill))
+        small = cv2.resize(img, (w, h), interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode(".png", small)
+        photo = tk.PhotoImage(data=_b64.b64encode(buf.tobytes()).decode("ascii"))
+    except Exception:
+        photo = None
+    _IMG[key] = photo
+    return photo
+
+
+class MiniBtn(tk.Canvas if NATIVE_MINI_OK else object):
+    """丸いボタン(なめらかな画像で描く)"""
+
+    def __init__(self, parent, text, cmd, w, h, color, hover=None, fg="#ffffff", font=None, bg="#ffffff", radius=None,
+                 border=""):
+        super().__init__(parent, width=w, height=h, bg=bg, highlightthickness=0, bd=0, cursor="hand2")
+        self.w, self.h, self.cmd = w, h, cmd
+        self.text, self.color, self.hover, self.fg = text, color, hover or color, fg
+        self.border = border
+        self.bgc = bg
+        self.font = font or (MINI_FONT, 9, "bold")
+        self.r = radius if radius is not None else h // 2
+        self._in = False
+        self.bind("<Enter>", lambda e: self._set_in(True))
+        self.bind("<Leave>", lambda e: self._set_in(False))
+        self.bind("<ButtonRelease-1>", self._click)
+        self.draw()
+
+    def _set_in(self, v):
+        self._in = v
+        self.draw()
+
+    def _click(self, e):
+        if 0 <= e.x <= self.w and 0 <= e.y <= self.h and self.cmd:
+            self.cmd()
+
+    def draw(self):
+        self.delete("all")
+        col = self.hover if self._in else self.color
+        r = max(2, min(self.r, self.h // 2, self.w // 2))
+        img = rr_img(self.w, self.h, r, col, self.bgc, self.border, 2 if self.border else 0)
+        if img is not None:
+            self.create_image(0, 0, image=img, anchor="nw")
+        else:                                           # cv2が無いとき(予備)
+            x1, y1, x2, y2 = 1, 1, self.w - 1, self.h - 1
+            pts = [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r, x2, y2, x2 - r, y2,
+                   x1 + r, y2, x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
+            self.create_polygon(pts, smooth=True, fill=col, outline=self.border or "")
+        self.create_text(self.w // 2, self.h // 2, text=self.text, fill=self.fg, font=self.font)
+
+    def update_btn(self, text=None, color=None, hover=None, fg=None, border=None):
+        ch = False
+        for k, v in (("text", text), ("color", color), ("hover", hover), ("fg", fg), ("border", border)):
+            if v is not None and getattr(self, k) != v:
+                setattr(self, k, v)
+                ch = True
+        if ch:
+            self.draw()
+
+
+class RoundBox(tk.Canvas if NATIVE_MINI_OK else object):
+    """角丸の枠。中身は .inner(Frame)に入れる"""
+
+    def __init__(self, parent, w, h, r, fill, bg, padx, pady):
+        super().__init__(parent, width=w, height=h, bg=bg, highlightthickness=0, bd=0)
+        img = rr_img(w, h, r, fill, bg)
+        if img is not None:
+            self.create_image(0, 0, image=img, anchor="nw")
+        else:
+            self.configure(bg=fill)
+        self.inner = tk.Frame(self, bg=fill)
+        self.create_window(padx, pady, window=self.inner, anchor="nw", width=w - 2 * padx, height=h - 2 * pady)
+
+
+class NativeMini:
+
+    def __init__(self, ctrl, on_back):
+        self.ctrl = ctrl
+        self.on_back = on_back          # 「元に戻す」で呼ぶ(通常のブラウザ画面を開く)
+        self.closing = False
+        self.alive = False
+        self.thread = None
+        self.msg = ("", 0.0)            # 一時的なメッセージ(文, 消える時刻)
+        self.sugg = []
+        self.sel = -1
+        self.pop = None
+
+    def start(self):
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.closing = True
+
+    # ---- 窓の組み立て
+    def _run(self):
+        self.alive = True
+        try:
+            try:
+                import ctypes
+                ctypes.windll.shcore.SetProcessDpiAwareness(1)     # くっきり表示(Windows)
+            except Exception:
+                pass
+            _IMG.clear()
+            self.root = tk.Tk()
+            self._build()
+            self.root.after(400, self._tick)
+            self.root.mainloop()
+            self._release()
+        except Exception as e:
+            self.alive = False
+            self.ctrl.log("全体", "ミニ表示を開けませんでした(%s)。ブラウザ版で開きます" % e)
+            self.ctrl.mini_active = False
+            try:
+                open_app_window("http://127.0.0.1:%d/mini" % WEB_PORT, "870,165")
+            except Exception:
+                pass
+            return
+        self.alive = False
+
+    def _release(self):
+        """Tkの部品は、作ったスレッド(このスレッド)の中で片付ける。別のスレッドで片付くと、Tkが異常終了する"""
+        import gc
+        for k in list(vars(self)):
+            if k not in ("ctrl", "on_back", "closing", "alive", "thread", "msg", "W", "scale", "S", "F"):
+                setattr(self, k, None)
+        _IMG.clear()
+        gc.collect()
+
+    def _build(self):
+        c = self.ctrl
+        r = self.root
+        r.withdraw()
+        r.overrideredirect(True)
+        try:
+            r.attributes("-topmost", True)
+        except Exception:
+            pass
+        r.configure(bg=MC["line"])
+        try:
+            self.scale = max(1.0, float(r.winfo_fpixels("1i")) / 96.0) * MINI_SIZE
+        except Exception:
+            self.scale = MINI_SIZE
+        S = self.S = lambda v: int(round(v * self.scale))
+        F = self.F = lambda size, bold=False: (MINI_FONT, max(7, int(round(size * MINI_SIZE))), "bold") if bold else (MINI_FONT, max(7, int(round(size * MINI_SIZE))))
+        fr = self.fr = tk.Frame(r, bg=MC["card"])
+        fr.pack(fill="both", expand=True, padx=1, pady=1)
+
+        # 3列: 左=稼働数・クエスト・宝箱/絆・周回数 | 中=各台の設定(縦3段) | 右=全台開始・元に戻す
+        body = tk.Frame(fr, bg=MC["card"])
+        body.pack(fill="x", padx=S(14), pady=(S(12), 0))
+        left = tk.Frame(body, bg=MC["card"])
+        left.pack(side="left", fill="y")
+        HEADH = S(30)         # 「稼働 ○/3台」の段の高さ
+        mid = tk.Frame(body, bg=MC["card"])
+        mid.pack(side="left", padx=(S(16), S(16)), pady=(HEADH, 0))
+        right = tk.Frame(body, bg=MC["card"])
+        right.pack(side="left", fill="y", pady=(HEADH + S(10), 0))
+        RH = S(49)            # 1段の高さ(左と中は同じ高さで揃える)
+
+        # --- 左: 0段目 稼働数
+        head = tk.Frame(left, bg=MC["card"], height=HEADH, width=S(320))
+        head.pack(fill="x")
+        head.pack_propagate(False)
+        self.grip = tk.Label(head, text="⠿", bg=MC["card"], fg=MC["sub"], font=F(13), cursor="fleur")
+        self.grip.pack(side="left")
+        self.info = tk.Label(head, text="", bg=MC["card"], fg=MC["text"], font=F(11, True), cursor="fleur", anchor="w")
+        self.info.pack(side="left", padx=(S(4), 0))
+        self.tab_btns = {}
+        for key, label in (("other", "その他"), ("main", "周回")):
+            tb = MiniBtn(head, label, (lambda kk=key: self._set_view(kk)), S(58), S(24), MC["acc"], MC["acc_h"], "#ffffff",
+                         F(9, True), MC["card"])
+            tb.pack(side="right", padx=(S(4), 0))
+            self.tab_btns[key] = tb
+
+        # 左の中身は「周回」用(lm)と「その他」用(lo)を切り替える
+        lm = self.lm = tk.Frame(left, bg=MC["card"])
+        lm.pack(fill="x")
+        lo = self.lo = tk.Frame(left, bg=MC["card"])
+        self.view = "main"
+
+        # --- 左: 1段目 クエスト
+        qrow = tk.Frame(lm, bg=MC["card"], height=RH, width=S(320))
+        qrow.pack(fill="x")
+        qrow.pack_propagate(False)
+        self.hist_btn = MiniBtn(qrow, "最近 ▾", self._hist_menu, S(76), S(44), MC["gray"], MC["gray_h"], MC["text"],
+                                F(10, True), MC["card"])
+        self.hist_btn.pack(side="right", padx=(S(8), 0))
+        ebox = RoundBox(qrow, S(236), S(44), S(22), MC["field"], MC["card"], S(18), S(8))
+        ebox.pack(side="left", pady=S(2))
+        self.ph = "クエスト名を入力"
+        self.entry = tk.Entry(ebox.inner, bd=0, relief="flat", bg=MC["field"], fg=MC["muted"], font=F(12),
+                              insertbackground=MC["text"], highlightthickness=0)
+        self.entry.pack(fill="both", expand=True)
+        self.entry.insert(0, self.ph)
+        self.entry.bind("<Button-1>", lambda e: (self.entry.focus_force(), None)[1])
+        self.entry.bind("<FocusIn>", self._e_in)
+        self.entry.bind("<FocusOut>", lambda e: self.root.after(180, self._e_out))
+        self.entry.bind("<KeyRelease>", self._e_key)
+        self.entry.bind("<Return>", lambda e: self._e_enter())
+        self.entry.bind("<Escape>", lambda e: self._close_pop())
+        self.entry.bind("<Down>", lambda e: self._move_sel(1))
+        self.entry.bind("<Up>", lambda e: self._move_sel(-1))
+
+        # --- 左: 2段目 宝箱・絆確認
+        trow = tk.Frame(lm, bg=MC["card"], height=RH, width=S(320))
+        trow.pack(fill="x")
+        trow.pack_propagate(False)
+        self.b_item = MiniBtn(trow, "宝箱 OFF", self._toggle_item, S(116), S(44), MC["gray"], MC["gray_h"], MC["text"],
+                              F(10, True), MC["card"])
+        self.b_item.pack(side="left", pady=S(2))
+        self.b_kz = MiniBtn(trow, "絆確認 OFF", self._toggle_kz, S(130), S(44), MC["gray"], MC["gray_h"], MC["text"],
+                            F(10, True), MC["card"])
+        self.b_kz.pack(side="left", padx=(S(8), 0), pady=S(2))
+
+        # --- 左: 3段目 ホスト交代の周回数
+        mrow = tk.Frame(lm, bg=MC["card"], height=RH, width=S(320))
+        mrow.pack(fill="x")
+        mrow.pack_propagate(False)
+        tk.Label(mrow, text="ホスト交代", bg=MC["card"], fg=MC["sub"], font=F(10)).pack(side="left")
+        self.b_minus = MiniBtn(mrow, "－", lambda: self._rot(-1), S(44), S(44), MC["gray"], MC["gray_h"], MC["text"],
+                               F(12, True), MC["card"])
+        self.b_minus.pack(side="left", padx=(S(10), 0))
+        self.rot_lb = tk.Label(mrow, text="5", bg=MC["card"], fg=MC["text"], font=F(13, True), width=4)
+        self.rot_lb.pack(side="left")
+        self.b_plus = MiniBtn(mrow, "＋", lambda: self._rot(1), S(44), S(44), MC["gray"], MC["gray_h"], MC["text"],
+                              F(12, True), MC["card"])
+        self.b_plus.pack(side="left")
+        tk.Label(mrow, text="周ごと", bg=MC["card"], fg=MC["sub"], font=F(10)).pack(side="left", padx=(S(6), 0))
+
+        # --- 左(その他): 周回機能(1つだけON)
+        self.mode_btns = []
+        for k in range(3):
+            fr_ = tk.Frame(lo, bg=MC["card"], height=RH, width=S(320))
+            fr_.pack(fill="x")
+            fr_.pack_propagate(False)
+            mb_ = MiniBtn(fr_, "", (lambda kk=k: self._pick_mode(kk)), S(256), S(35), MC["gray"], MC["gray_h"], MC["text"],
+                          F(8, True), MC["card"])
+            mb_.pack(side="left", pady=S(7))
+            self.mode_btns.append(mb_)
+        self.qo_modes = []
+
+        # --- 中: 各台(縦に3段)
+        self.rows = []
+        self.sbs = []
+        for i in range(3):
+            cell = RoundBox(mid, S(540), RH - S(4), S(22), MC["field"], MC["card"], S(12), S(3))
+            cell.pack(pady=(0 if i == 0 else S(4), 0))
+            inner = cell.inner
+            bs = S(34)
+            badge = tk.Canvas(inner, width=bs, height=bs, bg=MC["field"], highlightthickness=0, bd=0)
+            bimg = rr_img(bs, bs, bs // 2, MC["inst"][i], MC["field"])      # なめらかな丸(数字の背景)
+            if bimg is not None:
+                badge.create_image(0, 0, image=bimg, anchor="nw")
+            else:
+                badge.create_oval(1, 1, bs - 1, bs - 1, fill=MC["inst"][i], outline="")
+            badge.create_text(bs // 2, bs // 2, text=str(i + 1), fill="#ffffff", font=F(12, True))
+            badge.pack(side="left")
+            btns = []
+            rbf = tk.Frame(inner, bg=MC["field"])
+            rbf.pack(side="left")
+            sb = MiniBtn(inner, "開始", (lambda ii=i: self._qo_row(ii)), S(62), S(30), MC["acc"], MC["acc_h"], "#ffffff",
+                         F(9, True), MC["field"])
+            sb.pack(side="left", padx=(S(8), 0))
+            self.sbs.append(sb)
+            qb = MiniBtn(inner, "開始", (lambda ii=i: self._qo_row(ii)), S(62), S(30), MC["acc"], MC["acc_h"], "#ffffff",
+                         F(9, True), MC["field"])
+            for role in (ROLE_HOST, ROLE_GUEST, ROLE_OFF):
+                bt = MiniBtn(rbf, role, (lambda ii=i, rr=role: self._role(ii, rr)), S(72), S(38), MC["cellbtn"],
+                             MC["cellbtn_h"], MC["sub"], F(10, True), MC["field"])
+                bt.pack(side="left", padx=(S(8), 0))
+                btns.append((role, bt))
+            st = tk.Label(inner, text="", bg=MC["field"], fg=MC["sub"], font=F(10), anchor="w", cursor="fleur", width=1)
+            st.pack(side="left", padx=(S(12), 0), fill="x", expand=True)
+            self.rows.append((badge, btns, st, cell, inner, rbf, qb))
+
+        # --- 右: 全台開始/停止、元に戻す
+        self.big = MiniBtn(right, "全台開始", self._toggle_all, S(190), S(70), MC["acc"], MC["acc_h"], "#ffffff",
+                           F(14, True), MC["card"])
+        self.big.pack()
+        MiniBtn(right, "元に戻す", self._back, S(190), S(44), MC["gray"], MC["gray_h"], MC["text"], F(10, True),
+                MC["card"]).pack(pady=(S(8), 0))
+
+        self.stat = tk.Label(fr, text="", bg=MC["card"], fg=MC["sub"], font=F(10), anchor="w", cursor="fleur")
+        self.stat.pack(fill="x", padx=S(16), pady=(S(6), S(8)))
+
+        # ドラッグで移動
+        self.drag = {}
+
+        def press(e):
+            self.drag["x"], self.drag["y"] = e.x_root - r.winfo_x(), e.y_root - r.winfo_y()
+
+        def move(e):
+            if "x" in self.drag:
+                r.geometry("+%d+%d" % (e.x_root - self.drag["x"], e.y_root - self.drag["y"]))
+
+        def release(e):
+            self.drag.clear()
+            self._save_pos()
+        widgets = [fr, body, left, mid, right, head, trow, mrow, qrow, self.grip, self.info, self.stat] + [x[2] for x in self.rows]
+        for w in widgets:
+            w.bind("<ButtonPress-1>", press)
+            w.bind("<B1-Motion>", move)
+            w.bind("<ButtonRelease-1>", release)
+
+        r.update_idletasks()
+        W = r.winfo_reqwidth()
+        self.pw = W
+        pos = c.cfg.get("mini_pos")
+        sw, sh = r.winfo_screenwidth(), r.winfo_screenheight()
+        h = r.winfo_reqheight()
+
+        if isinstance(pos, (list, tuple)) and len(pos) == 2 and 0 <= pos[0] < sw - S(60) and 0 <= pos[1] < sh - S(60):
+            x, y = int(pos[0]), int(pos[1])
+        else:
+            x, y = 0, sh - h - S(60)           # 初期位置: 画面の左下(タスクバーの上)
+        r.geometry("%dx%d+%d+%d" % (W, h, max(0, x), max(0, y)))
+        r.deiconify()
+        r.lift()
+        self._round_window(W, h)
+        self._refresh(force=True)
+
+    def _round_window(self, w, h):
+        """窓の四隅を丸くする(Windowsのみ。失敗しても見た目が四角いだけ)"""
+        if sys.platform != "win32":
+            return
+        try:
+            import ctypes
+            r = self.root
+            r.update_idletasks()
+            u, g = ctypes.windll.user32, ctypes.windll.gdi32
+            hwnd = u.GetParent(r.winfo_id()) or r.winfo_id()
+            rad = self.S(40)
+            rgn = g.CreateRoundRectRgn(0, 0, r.winfo_width() + 1, r.winfo_height() + 1, rad, rad)
+            u.SetWindowRgn(hwnd, rgn, True)
+        except Exception:
+            pass
+
+    # ---- 操作
+    def _save_pos(self):
+        try:
+            self.ctrl.cfg["mini_pos"] = [int(self.root.winfo_x()), int(self.root.winfo_y())]
+            save_config(self.ctrl.cfg)
+        except Exception:
+            pass
+
+    def _flash(self, text, sec=3.0):
+        self.msg = (text, time.time() + sec)
+
+    def _back(self):
+        self._save_pos()
+        self.closing = True
+        threading.Thread(target=self.on_back, daemon=True).start()
+
+    def _role(self, i, role):
+        r = self.ctrl.set_role(i, role)
+        if not r.get("ok"):
+            self._flash(r.get("msg", "変更できません"))
+        self._refresh(force=True)
+
+    def _set_view(self, v):
+        """周回 / その他 の切り替え(左の中身と、各台のボタンが入れ替わる)"""
+        if v == self.view:
+            return
+        self.view = v
+        if v == "other":
+            self.lm.pack_forget()
+            self.lo.pack(fill="x")
+        else:
+            self.lo.pack_forget()
+            self.lm.pack(fill="x")
+        for (badge, btns, st, cell, inner, rbf, qb), sb in zip(self.rows, self.sbs):
+            if v == "other":
+                rbf.pack_forget()
+                sb.pack_forget()
+                qb.pack(side="left", padx=(self.S(8), 0), before=st)
+            else:
+                qb.pack_forget()
+                rbf.pack(side="left", before=st)
+                sb.pack(side="left", padx=(self.S(8), 0), before=st)
+        self._refresh(force=True)
+
+    def _pick_mode(self, k):
+        if k >= len(self.qo_modes):
+            return
+        m = self.qo_modes[k]
+        cur = self.ctrl.cfg.get("qo_mode", "")
+        r = self.ctrl.set_qo_mode("" if cur == m["id"] else m["id"])
+        if r.get("msg"):
+            self._flash(r["msg"])
+        self._refresh(force=True)
+
+    def _qo_row(self, i):
+        if self.ctrl.running(i):
+            r = self.ctrl.stop(i)
+        elif self.view == "other":
+            r = self.ctrl.start_quest_only([i])
+        else:
+            r = self.ctrl.start(i)
+        if r.get("msg"):
+            self._flash(r["msg"])
+        self.root.after(300, lambda: self._refresh(force=True))
+
+    def _toggle_all(self):
+        if self.view == "other":
+            busy = any(w.quest_only and w.is_alive() for w in list(self.ctrl.workers.values()))
+            r = self.ctrl.stop_quest_only() if busy else self.ctrl.start_quest_only([0, 1, 2])
+            if r.get("msg"):
+                self._flash(r["msg"])
+            self.root.after(300, lambda: self._refresh(force=True))
+            return
+        any_run = any(self.ctrl.running(i) for i in range(3))
+        r = self.ctrl.stop_all() if any_run else self.ctrl.start_all()
+        if r.get("msg"):
+            self._flash(r["msg"])
+        self.root.after(300, lambda: self._refresh(force=True))
+
+    def _toggle_item(self):
+        self.ctrl.set_item(not self.ctrl.cfg.get("item_on"))
+        self._refresh(force=True)
+
+    def _toggle_kz(self):
+        self.ctrl.set_kizuna(not self.ctrl.cfg.get("kizuna_on"))
+        self._refresh(force=True)
+
+    def _rot(self, d):
+        n = int(self.ctrl.cfg.get("rotate_n", 5)) + d
+        self.ctrl.set_rotate(max(0, min(99, n)))
+        self._refresh(force=True)
+
+    # ---- クエストの選択
+    def _pick(self, monster, attr="", diff=""):
+        self.ctrl.set_monster(monster, attr, diff)
+        self._close_pop()
+        self.entry.delete(0, "end")
+        self.entry.insert(0, monster)
+        self.entry.configure(fg=MC["text"])
+        self.fr.focus_set()
+        self._flash("選択: " + monster)
+
+    def _e_in(self, e):
+        if self.entry.get() == self.ph:
+            self.entry.delete(0, "end")
+            self.entry.configure(fg=MC["text"])
+        else:
+            self.entry.select_range(0, "end")
+        self._suggest()
+
+    def _e_out(self):
+        try:
+            if self.root.focus_get() is not self.entry:
+                self._close_pop()
+                self._sync_entry(force=True)
+        except Exception:
+            pass
+
+    def _e_key(self, e):
+        if e.keysym in ("Return", "Escape", "Down", "Up", "Tab", "Shift_L", "Shift_R", "Control_L", "Control_R"):
+            return
+        self._suggest()
+
+    def _candidates(self):
+        txt = self.entry.get().strip()
+        if txt == self.ph:
+            txt = ""
+        k = _norm_kana(txt)
+        qs = self.ctrl.quests
+        hits = [q for q in qs if not k or k in _norm_kana(q["monster"])]
+        out = hits[:30]
+        if txt and not any(q["monster"] == txt for q in qs):     # 一覧に無い名前は、最後の候補として「そのまま検索」
+            out.append({"monster": txt, "attr": "", "diff": "", "free": True})
+        return out
+
+    def _suggest(self):
+        self.sugg = self._candidates()
+        self.sel = 0 if self.sugg else -1
+        if not self.sugg:
+            self._close_pop()
+            return
+        if self.pop is None:
+            p = self.pop = tk.Toplevel(self.root)
+            p.overrideredirect(True)
+            try:
+                p.attributes("-topmost", True)
+            except Exception:
+                pass
+            p.configure(bg=MC["line"])
+            self.lb = tk.Listbox(p, bd=0, highlightthickness=0, relief="flat", activestyle="none", font=self.F(10),
+                                 bg="#ffffff", fg=MC["text"], selectbackground=MC["acc"], selectforeground="#ffffff",
+                                 height=8, exportselection=False)
+            self.lb.pack(fill="both", expand=True, padx=1, pady=1)
+            self.lb.bind("<ButtonRelease-1>", self._lb_click)
+        self.lb.delete(0, "end")
+        for q in self.sugg:
+            if q.get("free"):
+                self.lb.insert("end", "「%s」でそのまま検索" % q["monster"])
+            else:
+                tag = "  ".join(x for x in (q.get("attr", ""), q.get("diff", "")) if x)
+                self.lb.insert("end", q["monster"] + ("    " + tag if tag else ""))
+        self.lb.configure(height=min(8, len(self.sugg)))
+        self.lb.selection_clear(0, "end")
+        self.lb.selection_set(0)
+        self.root.update_idletasks()
+        x = self.entry.winfo_rootx() - self.S(4)
+        y = self.entry.winfo_rooty() + self.entry.winfo_height() + self.S(8)
+        self.pop.geometry("%dx%d+%d+%d" % (max(self.S(320), self.entry.winfo_width() + self.S(8)), self.lb.winfo_reqheight() + 2, x, y))
+        self.pop.lift()
+
+    def _close_pop(self):
+        if self.pop is not None:
+            try:
+                self.pop.destroy()
+            except Exception:
+                pass
+            self.pop = None
+        self.sugg, self.sel = [], -1
+
+    def _move_sel(self, d):
+        if not self.sugg or self.pop is None:
+            return "break"
+        self.sel = max(0, min(len(self.sugg) - 1, self.sel + d))
+        self.lb.selection_clear(0, "end")
+        self.lb.selection_set(self.sel)
+        self.lb.see(self.sel)
+        return "break"
+
+    def _lb_click(self, e):
+        try:
+            idx = self.lb.nearest(e.y)
+            q = self.sugg[idx]
+        except Exception:
+            return
+        self._pick(q["monster"], q.get("attr", ""), q.get("diff", ""))
+
+    def _e_enter(self):
+        if self.sugg and 0 <= self.sel < len(self.sugg):
+            q = self.sugg[self.sel]
+            self._pick(q["monster"], q.get("attr", ""), q.get("diff", ""))
+        else:
+            txt = self.entry.get().strip()
+            if txt and txt != self.ph:
+                self._pick(txt)
+
+    def _hist_menu(self):
+        m = tk.Menu(self.root, tearoff=0, font=self.F(10))
+        hist = list(self.ctrl.history)[:5]
+        if not hist:
+            m.add_command(label="(履歴はありません)", state="disabled")
+        for h in hist:
+            lab = h["monster"] + ("(%s)" % h["diff"] if h.get("diff") else "")
+            m.add_command(label=lab, command=(lambda hh=h: self._pick(hh["monster"], hh.get("attr", ""), hh.get("diff", ""))))
+        try:
+            m.tk_popup(self.hist_btn.winfo_rootx(), self.hist_btn.winfo_rooty() + self.hist_btn.winfo_height())
+        finally:
+            m.grab_release()
+
+    def _sync_entry(self, force=False):
+        """入力中でなければ、いま選ばれているクエスト名を表示する"""
+        try:
+            if not force and self.root.focus_get() is self.entry:
+                return
+        except Exception:
+            pass
+        cur = self.ctrl.cfg.get("monster", "")
+        want = cur if cur else self.ph
+        if self.entry.get() != want:
+            self.entry.delete(0, "end")
+            self.entry.insert(0, want)
+        self.entry.configure(fg=MC["text"] if cur else MC["muted"])
+
+    # ---- 表示の更新
+    def _tick(self):
+        if self.closing or self.ctrl.quit_ev.is_set():
+            self._close_pop()
+            try:
+                self.root.destroy()
+            except Exception:
+                pass
+            return
+        try:
+            self._refresh()
+        except Exception:
+            pass
+        self.root.after(500, self._tick)
+
+    def _refresh(self, force=False):
+        c = self.ctrl
+        s = c.state(local=True)
+        run = [x for x in s["instances"] if x["running"]]
+        mon = s.get("monster") or ""
+        self.info.configure(text="稼働 %d/3台%s" % (len(run), (" ・ " + (mon if len(mon) <= 7 else mon[:6] + "…")) if mon else ""))
+        for k, tb in self.tab_btns.items():
+            sel = (k == self.view)
+            tb.update_btn(color=MC["acc"] if sel else MC["gray"], hover=MC["acc_h"] if sel else MC["gray_h"],
+                          fg="#ffffff" if sel else MC["sub"])
+        self.qo_modes = s.get("qo_modes") or []
+        qo_busy = any(x.get("qo") and x["running"] for x in s["instances"])
+        for k, mb_ in enumerate(self.mode_btns):
+            if k < len(self.qo_modes):
+                m = self.qo_modes[k]
+                on = (s.get("qo_mode") == m["id"])
+                mb_.update_btn(text="%s  %s" % (m["name"], "ON" if on else "OFF"), color=MC["acc"] if on else MC["gray"],
+                               hover=MC["acc_h"] if on else MC["gray_h"],
+                               fg="#ffffff" if on else (MC["muted"] if qo_busy else MC["text"]))
+        for i, it in enumerate(s["instances"]):
+            badge, btns, st, cell, inner, rbf, qb = self.rows[i]
+            for role, b in btns:
+                on = (it["role"] == role)
+                b.update_btn(color=MC["inst"][i] if on else MC["cellbtn"], hover=MC["inst"][i] if on else MC["cellbtn_h"],
+                             fg="#ffffff" if on else MC["sub"])
+            if self.view == "other":
+                txt = (it["status"] if it.get("qo") else "周回中のため使えません") if it["running"] else (it.get("qo_last") or "待機中")
+                if it["running"]:
+                    qb.update_btn(text="停止" if it.get("qo") else "周回中", color="#ffffff" if it.get("qo") else MC["cellbtn"],
+                                  hover=MC["gray_h"] if it.get("qo") else MC["cellbtn"],
+                                  fg=MC["text"] if it.get("qo") else MC["muted"], border=MC["text"] if it.get("qo") else "")
+                else:
+                    has = bool(s.get("qo_mode"))
+                    qb.update_btn(text="開始", color=MC["acc"] if has else MC["cellbtn"], hover=MC["acc_h"] if has else MC["cellbtn"],
+                                  fg="#ffffff" if has else MC["muted"], border="")
+            else:
+                txt = (it["status"] + ("(%d周)" % it["lap"] if it["lap"] else "")) if it["running"] else "待機中"
+                sb = self.sbs[i]
+                if it["running"]:
+                    sb.update_btn(text="停止", color="#ffffff", hover=MC["gray_h"], fg=MC["text"], border=MC["text"])
+                else:
+                    off = (it["role"] == ROLE_OFF)
+                    sb.update_btn(text="開始", color=MC["cellbtn"] if off else MC["acc"], hover=MC["cellbtn"] if off else MC["acc_h"],
+                                  fg=MC["muted"] if off else "#ffffff", border="")
+            lim = 30 if self.view == "other" else 17
+            st.configure(text=txt if len(txt) <= lim else txt[:lim - 1] + "…", fg=MC["text"] if it["running"] else MC["sub"])
+        anyrun = qo_busy if self.view == "other" else bool(run)
+        self.big.update_btn(text="全台停止" if anyrun else "全台開始", color="#ffffff" if anyrun else MC["acc"],
+                            hover=MC["gray"] if anyrun else MC["acc_h"], fg=MC["text"] if anyrun else "#ffffff",
+                            border=MC["text"] if anyrun else "")
+        on = bool(s.get("item_on"))
+        self.b_item.update_btn(text="宝箱 ON" if on else "宝箱 OFF", color=MC["acc"] if on else MC["gray"],
+                               hover=MC["acc_h"] if on else MC["gray_h"], fg="#ffffff" if on else MC["text"])
+        kz = bool(s.get("kizuna_on"))
+        self.b_kz.update_btn(text="絆確認 ON" if kz else "絆確認 OFF", color=MC["acc"] if kz else MC["gray"],
+                             hover=MC["acc_h"] if kz else MC["gray_h"], fg="#ffffff" if kz else MC["text"])
+        n = int(s.get("rotate_n", 0))
+        self.rot_lb.configure(text=str(n) if n else "なし")
+        if time.time() < self.msg[1]:
+            self.stat.configure(text="● " + self.msg[0], fg=MC["text"])
+        elif run:
+            i = s["instances"].index(run[0])
+            self.stat.configure(text="● %d台目 %s" % (i + 1, run[0]["status"]), fg=MC["text"])
+        else:
+            self.stat.configure(text="● 停止中", fg=MC["sub"])
+        self._sync_entry()
+
+
+# ---------------------------------------------------------------- 自動更新(GitHubから新しい版を取ってくる)
+# exeは「ランチャー」版(.pyを読み込んで動くもの)のときだけ、.pyを自分で置き換えられる。
+UPDATE_BASE = "https://raw.githubusercontent.com/NEMUi999/monst-tools/main/"
+UPDATE_NAME = "shoko_loop"
+
+
+def _vkey(v):
+    try:
+        return tuple(int(x) for x in str(v).strip().split("."))
+    except Exception:
+        return (0,)
+
+
+def upd_fetch(name, timeout=20):
+    req = urllib.request.Request((os.environ.get("MONST_UPDATE_BASE") or UPDATE_BASE) + name + "?t=%d" % int(time.time()),
+                                 headers={"User-Agent": "monst-tools-updater", "Cache-Control": "no-cache"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+
+def upd_script_path():
+    p = globals().get("__file__") or ""
+    return p if p.lower().endswith(".py") and os.path.isfile(p) else ""
+
+
+def upd_check(name, cur):
+    """新しい版があるか確認する"""
+    try:
+        m = json.loads(upd_fetch("versions.json").decode("utf-8")).get(name) or {}
+    except Exception as e:
+        return {"ok": False, "msg": "更新を確認できませんでした(%s)" % type(e).__name__}
+    latest = str(m.get("version", ""))
+    return {"ok": True, "latest": latest, "sha": str(m.get("sha256", "")),
+            "new": bool(latest) and _vkey(latest) > _vkey(cur), "can": bool(upd_script_path())}
+
+
+def upd_apply(name, info):
+    """新しい.pyをダウンロードして、今の.pyと入れ替える(元のファイルは .bak に残す)"""
+    path = upd_script_path()
+    if not path:
+        return {"ok": False, "msg": "このexeは自動更新に対応していません(ランチャー版にしてください)"}
+    try:
+        data = upd_fetch(name + ".py", 90)
+    except Exception as e:
+        return {"ok": False, "msg": "ダウンロードできませんでした(%s)" % type(e).__name__}
+    if info.get("sha") and hashlib.sha256(data).hexdigest() != info["sha"]:
+        return {"ok": False, "msg": "ダウンロードしたファイルが一致しません(あとでもう一度)"}
+    try:
+        compile(data.decode("utf-8"), name + ".py", "exec")
+    except Exception:
+        return {"ok": False, "msg": "新しいファイルに問題があったため、更新しませんでした"}
+    try:
+        tmp = path + ".new"
+        with open(tmp, "wb") as f:
+            f.write(data)
+        shutil.copy2(path, path + ".bak")
+        os.replace(tmp, path)
+    except Exception as e:
+        return {"ok": False, "msg": "ファイルを置き換えられませんでした(%s)" % type(e).__name__}
+    return {"ok": True}
+
+
+def upd_restart():
+    """自分をもう一度起動する(呼んだあと、このプロセスは終了させる)"""
+    env = dict(os.environ)
+    env.update({"MONST_RESTART_WAIT": "1", "MONST_JUST_UPDATED": "1", "PYINSTALLER_RESET_ENVIRONMENT": "1"})
+    cmd = [sys.executable] + (sys.argv[1:] if getattr(sys, "frozen", False) else sys.argv)
+    flags = (0x00000008 | 0x00000200) if os.name == "nt" else 0       # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    subprocess.Popen(cmd, env=env, creationflags=flags, close_fds=True)
+
+
+# ---------------------------------------------------------------- 制御(Web UIから呼ばれる)
+def _norm_kana(s):
+    import unicodedata
+    s = unicodedata.normalize("NFKC", s or "").lower()
+    s = "".join(chr(ord(c) - 0x60) if "\u30a1" <= c <= "\u30f6" else c for c in s)
+    return re.sub(r"[\s\u30fc\u30fb\-]", "", s)
+
+
+class DiscordBot(threading.Thread):
+    """Discordのチャンネルに書き込まれたコマンドで操作する(REST取得のみ。外から接続を受け付けない)。
+    自分のユーザーIDからのメッセージだけを、指定チャンネルでだけ受け付ける。"""
+    API = "https://discord.com/api/v10"
+    HELP = ("**書庫周回ツール コマンド**\n"
+            "`!status` 状況と各台の画面 / `!start` 全台開始 / `!stop` 全台停止\n"
+            "`!quest` 履歴を表示 / `!quest 1` 履歴の1番を選択 / `!quest 名前` 名前で検索して選択\n"
+            "`!item on|off` 宝箱アイテム / `!rotate 5` ホスト交代の周回数(0で交代なし)\n"
+            "`!menu` 操作パネル(ボタン)を出し直す")
+
+    PANEL = [("▶", "start"), ("⏹", "stop"), ("📊", "status"), ("🎯", "quest"), ("📦", "item")]
+    NUMS = ["1\ufe0f\u20e3", "2\ufe0f\u20e3", "3\ufe0f\u20e3", "4\ufe0f\u20e3", "5\ufe0f\u20e3"]
+    PANEL_TEXT = ("🎮 **書庫周回 操作パネル**(下のボタンをタップ)\n"
+                  "▶ 全台開始　⏹ 全台停止　📊 状況と画面　🎯 クエスト選択(履歴)　📦 宝箱アイテム切替\n"
+                  "※文字コマンドも使えます(`!help`)")
+
+    def __init__(self, ctrl, token, channel, owner):
+        super().__init__(daemon=True)
+        self.panel_id = None
+        self.quest_id = None
+        self.cnt = {}
+        self.ctrl, self.token, self.channel, self.owner = ctrl, token, str(channel), str(owner)
+        self.stop_ev = threading.Event()
+        self.status = "接続中…"
+        self.last_id = None
+
+    # -- HTTP
+    def _req(self, method, path, body=None, ctype="application/json", timeout=15):
+        data = None
+        if body is not None:
+            data = body if isinstance(body, (bytes, bytearray)) else json.dumps(body, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(self.API + path, data=data, method=method, headers={
+            "Authorization": "Bot " + self.token, "Content-Type": ctype,
+            "User-Agent": "DiscordBot (https://example.invalid, 1.0)"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read()
+            return json.loads(raw.decode("utf-8")) if raw else {}
+
+    def send(self, text, images=None):
+        try:
+            if images:
+                b = "----shoko" + secrets.token_hex(8)
+                parts = [("--%s\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n%s\r\n"
+                          % (b, json.dumps({"content": text[:1900]}, ensure_ascii=False))).encode("utf-8")]
+                for i, (fn, d) in enumerate(images[:4]):
+                    parts.append(("--%s\r\nContent-Disposition: form-data; name=\"files[%d]\"; filename=\"%s\"\r\nContent-Type: image/jpeg\r\n\r\n"
+                                  % (b, i, fn)).encode("utf-8") + d + b"\r\n")
+                parts.append(("--%s--\r\n" % b).encode("utf-8"))
+                self._req("POST", "/channels/%s/messages" % self.channel, b"".join(parts), "multipart/form-data; boundary=" + b, 30)
+            else:
+                self._req("POST", "/channels/%s/messages" % self.channel, {"content": text[:1900]})
+            return True
+        except Exception:
+            return False
+
+    # -- リアクション操作パネル(ボタン代わり)
+    @staticmethod
+    def _e(s):
+        return s.replace("\ufe0f", "")
+
+    def post_message(self, text, emojis):
+        m = self._req("POST", "/channels/%s/messages" % self.channel, {"content": text})
+        for em in emojis:
+            try:
+                self._req("PUT", "/channels/%s/messages/%s/reactions/%s/@me" % (self.channel, m["id"], urllib.parse.quote(em)))
+            except Exception:
+                pass
+            time.sleep(0.45)
+        return m["id"]
+
+    def ensure_panel(self, force=False):
+        pid = self.ctrl.cfg.get("bot_panel", "")
+        if pid and not force:
+            try:
+                self._req("GET", "/channels/%s/messages/%s" % (self.channel, pid))
+                self.panel_id = pid
+                return
+            except Exception:
+                pass
+        self.panel_id = self.post_message(self.PANEL_TEXT, [e for e, _ in self.PANEL])
+        self.ctrl.cfg["bot_panel"] = self.panel_id
+        self.ctrl._save_user_state()
+        try:
+            self._req("PUT", "/channels/%s/pins/%s" % (self.channel, self.panel_id))
+        except Exception:
+            pass
+
+    def _taps(self, mid):
+        """メッセージのリアクションから、あなたが押したものを返す(押したら消して、また押せるようにする)"""
+        try:
+            msg = self._req("GET", "/channels/%s/messages/%s" % (self.channel, mid))
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return None
+            return []
+        out = []
+        for r in msg.get("reactions") or []:
+            em = (r.get("emoji") or {}).get("name") or ""
+            key = (mid, self._e(em))
+            base = 1 if r.get("me") else 0
+            last = self.cnt.get(key, base)
+            cnt = r.get("count", 0)
+            if cnt > last:
+                try:
+                    users = self._req("GET", "/channels/%s/messages/%s/reactions/%s?limit=10" % (self.channel, mid, urllib.parse.quote(em)))
+                except Exception:
+                    users = []
+                if any(str(u.get("id")) == self.owner for u in users):
+                    out.append(self._e(em))
+                    try:
+                        self._req("DELETE", "/channels/%s/messages/%s/reactions/%s/%s" % (self.channel, mid, urllib.parse.quote(em), self.owner))
+                        cnt = base
+                    except Exception:
+                        pass
+            self.cnt[key] = cnt
+        return out
+
+    def poll_panels(self):
+        if self.panel_id:
+            taps = self._taps(self.panel_id)
+            if taps is None:
+                self.ensure_panel(force=True)
+                taps = []
+            for t in taps:
+                act = next((a for e, a in self.PANEL if self._e(e) == t), None)
+                if act:
+                    self.do_action(act)
+        if self.quest_id:
+            taps = self._taps(self.quest_id)
+            if taps is None:
+                self.quest_id = None
+            else:
+                for t in taps:
+                    for i, n in enumerate(self.NUMS):
+                        if self._e(n) == t and i < len(self.ctrl.history):
+                            h = self.ctrl.history[i]
+                            self.ctrl.set_monster(h["monster"], h.get("attr", ""), h.get("diff", ""))
+                            self.send("✅ クエスト: %s" % h["monster"])
+                            try:
+                                self._req("DELETE", "/channels/%s/messages/%s" % (self.channel, self.quest_id))
+                            except Exception:
+                                pass
+                            self.quest_id = None
+                            break
+                    if not self.quest_id:
+                        break
+
+    def do_action(self, act):
+        c = self.ctrl
+        if act == "start":
+            self.send("▶ " + c.start_all().get("msg", "開始しました"))
+        elif act == "stop":
+            self.send("■ " + c.stop_all().get("msg", "停止します"))
+        elif act == "status":
+            self.send(c.status_text(), c.status_images())
+        elif act == "item":
+            on = not c.cfg.get("item_on")
+            c.set_item(on)
+            self.send("📦 宝箱アイテム: " + ("ON" if on else "OFF"))
+        elif act == "quest":
+            hist = c.history[:5]
+            if not hist:
+                return self.send("履歴がありません。`!quest 名前` で選んでください")
+            lines = ["🎯 **クエスト履歴**(番号をタップ)  現在: %s" % (c.cfg.get("monster") or "(未選択)")]
+            lines += ["%s %s%s" % (self.NUMS[i], h["monster"], "(%s)" % h["diff"] if h.get("diff") else "") for i, h in enumerate(hist)]
+            self.quest_id = self.post_message("\n".join(lines), self.NUMS[:len(hist)])
+
+    # -- ループ
+    def run(self):
+        try:
+            me = self._req("GET", "/users/@me")
+            self.status = "接続中: %s" % me.get("username", "bot")
+            latest = self._req("GET", "/channels/%s/messages?limit=1" % self.channel)
+            self.last_id = latest[0]["id"] if latest else "0"      # 起動前の発言は無視
+        except urllib.error.HTTPError as e:
+            self.status = {401: "トークンが無効です", 403: "チャンネルを見る権限がありません", 404: "チャンネルIDが違います"}.get(e.code, "エラー %s" % e.code)
+            return
+        except Exception as e:
+            self.status = "接続できません: %s" % e
+        fails = 0
+        try:
+            self.ensure_panel()
+        except Exception:
+            pass
+        while not self.stop_ev.wait(2 if fails == 0 else min(30, 3 + fails * 3)):
+            try:
+                self.poll_panels()
+                msgs = self._req("GET", "/channels/%s/messages?after=%s&limit=20" % (self.channel, self.last_id))
+                if fails:
+                    self.status = "接続中"
+                fails = 0
+                for m in sorted(msgs, key=lambda x: int(x["id"])):
+                    self.last_id = m["id"]
+                    a = m.get("author") or {}
+                    if a.get("bot") or str(a.get("id")) != self.owner:
+                        continue
+                    txt = (m.get("content") or "").strip()
+                    if txt.startswith(("!", "！")):
+                        self.handle(txt[1:].strip())
+            except urllib.error.HTTPError as e:
+                fails += 1
+                self.status = "エラー %s" % e.code
+                if e.code in (401, 403, 404):
+                    return
+            except Exception:
+                fails += 1
+                self.status = "通信エラー(再試行中)"
+
+    def handle(self, cmd):
+        c = self.ctrl
+        parts = cmd.split(None, 1)
+        name = parts[0].lower() if parts else ""
+        arg = parts[1].strip() if len(parts) > 1 else ""
+        try:
+            if name in ("menu", "panel", "メニュー", "パネル"):
+                self.ensure_panel(force=True)
+            elif name in ("help", "ヘルプ", "?"):
+                self.send(self.HELP)
+            elif name in ("status", "状況", "s"):
+                self.send(c.status_text(), c.status_images())
+            elif name in ("start", "開始"):
+                self.send("▶ " + c.start_all().get("msg", "開始しました"))
+            elif name in ("stop", "停止"):
+                self.send("■ " + c.stop_all().get("msg", "停止します"))
+            elif name in ("item", "宝箱"):
+                on = arg.lower() in ("on", "オン", "1", "使う")
+                if arg.lower() not in ("on", "off", "オン", "オフ", "1", "0", "使う", "使わない"):
+                    return self.send("使い方: `!item on` / `!item off`")
+                c.set_item(on)
+                self.send("宝箱アイテム: " + ("ON" if on else "OFF"))
+            elif name in ("rotate", "交代"):
+                if not arg.isdigit():
+                    return self.send("使い方: `!rotate 5`(0で交代なし)")
+                c.set_rotate(int(arg))
+                self.send("ホスト交代: " + ("%d周ごと" % int(arg) if int(arg) else "なし"))
+            elif name in ("quest", "クエスト", "q"):
+                self.cmd_quest(arg)
+            else:
+                self.send("コマンドが分かりません。`!help` で一覧を表示します。")
+        except Exception as e:
+            self.send("エラー: %s" % e)
+
+    def cmd_quest(self, arg):
+        c = self.ctrl
+        hist = c.history
+        if not arg:
+            lines = ["現在: %s" % (c.cfg.get("monster") or "(未選択)")]
+            lines += ["%d. %s%s" % (i + 1, h["monster"], "(%s)" % h["diff"] if h.get("diff") else "") for i, h in enumerate(hist)]
+            return self.send("\n".join(lines) + ("\n`!quest 番号` で選択" if hist else ""))
+        if arg.isdigit() and 1 <= int(arg) <= len(hist):
+            h = hist[int(arg) - 1]
+            c.set_monster(h["monster"], h.get("attr", ""), h.get("diff", ""))
+            return self.send("✅ クエスト: %s" % h["monster"])
+        k = _norm_kana(arg)
+        hits = [q for q in c.quests if k in _norm_kana(q["monster"])]
+        exact = [q for q in hits if _norm_kana(q["monster"]) == k]
+        hits = exact or hits
+        if len(hits) == 1 or exact:
+            q = hits[0]
+            c.set_monster(q["monster"], q.get("attr", ""), q.get("diff", ""))
+            return self.send("✅ クエスト: %s(%s %s)" % (q["monster"], q.get("attr", ""), q.get("diff", "")))
+        if not hits:
+            return self.send("「%s」に一致するクエストが見つかりません" % arg)
+        self.send("候補が%d件あります。もう少し絞ってください:\n%s" % (len(hits), "\n".join("・%s(%s)" % (q["monster"], q.get("diff", "")) for q in hits[:12])))
+
+
+class Controller:
+    def __init__(self, matcher=None, cfg=None):
+        self.cfg = cfg if cfg is not None else load_config()
+        self.m = matcher or Matcher()
+        self.workers = {}            # idx -> Worker
+        self.status = {}             # serial -> 状態テキスト
+        self.last_lap = {}           # idx -> 直近の周回数
+        self.upd = {"ok": False, "new": False, "latest": "", "can": bool(upd_script_path()), "checked": 0, "msg": ""}
+        self.qo_last = {}            # idx -> 「クエスト中だけ自動」の直近の結果(完了/中止と時刻)
+        self.logs = collections.deque(maxlen=300)
+        self.lock = threading.RLock()
+        self.quests = sort_quests(load_quests())
+        self.quests_rev = 1
+        self.updating = False
+        self.update_msg = ""
+        self.quit_ev = threading.Event()
+        self.shot_cache = {}
+        self.shot_cache_z = {}
+        self.shot_locks = [threading.Lock() for _ in range(3)]
+        self._norm_instances()
+        self._load_user_state()
+        self.bot = None
+        self.swap_ctx = None         # 全台MAX→入れ替え中の情報(None=通常)
+        self.boot_imgs = {}
+        if not os.environ.get("SHOKO_NO_BOT"):
+            self.start_bot()
+        if not os.environ.get("SHOKO_NO_HANDOFF"):
+            threading.Thread(target=self._handoff_loop, daemon=True).start()
+        # スマホ用のアクセスキー: フォルダを入れ替えても変わらないよう、ユーザー領域に保存して固定化する
+        k = self._load_key() or self.cfg.get("key") or secrets.token_urlsafe(12)
+        self._store_key(k)
+
+    # -- 前回の選択・履歴(フォルダを入れ替えても引き継げるようユーザー領域に保存)
+    @staticmethod
+    def _state_path():
+        base = os.environ.get("APPDATA") or os.path.expanduser("~")
+        return os.path.join(base, "shoko_loop", "state.json")
+
+    def _load_user_state(self):
+        self.history = []
+        try:
+            with open(self._state_path(), "r", encoding="utf-8") as f:
+                st = json.load(f)
+            self.cfg["monster"] = str(st.get("monster", self.cfg.get("monster", "")))
+            self.cfg["pick"] = st.get("pick") or {}
+            self.cfg["item_on"] = bool(st.get("item_on", self.cfg.get("item_on", False)))
+            self.cfg["kizuna_on"] = bool(st.get("kizuna_on", self.cfg.get("kizuna_on", False)))
+            self.history = [h for h in (st.get("history") or []) if isinstance(h, dict) and h.get("monster")][:5]
+            self.cfg["discord_url"] = str(st.get("discord_url", self.cfg.get("discord_url", "")))
+            self.cfg["stuck_min"] = int(st.get("stuck_min", self.cfg.get("stuck_min", 10)))
+            self.cfg["rotate_n"] = int(st.get("rotate_n", self.cfg.get("rotate_n", 5)))
+            for k in ("bot_token", "bot_channel", "bot_owner", "bot_panel"):
+                self.cfg[k] = str(st.get(k, self.cfg.get(k, "")))
+        except Exception:
+            pass
+        if not self.history and self.cfg.get("monster"):
+            pk = self.cfg.get("pick") or {}
+            self.history = [{"monster": self.cfg["monster"], "attr": pk.get("attr", ""), "diff": pk.get("diff", "")}]
+
+    def _save_user_state(self):
+        try:
+            os.makedirs(os.path.dirname(self._state_path()), exist_ok=True)
+            with open(self._state_path(), "w", encoding="utf-8") as f:
+                json.dump({"monster": self.cfg.get("monster", ""), "pick": self.cfg.get("pick") or {},
+                           "item_on": bool(self.cfg.get("item_on")), "kizuna_on": bool(self.cfg.get("kizuna_on")), "history": self.history[:5],
+                           "discord_url": self.cfg.get("discord_url", ""), "stuck_min": self.cfg.get("stuck_min", 10),
+                           "rotate_n": self.cfg.get("rotate_n", 5),
+                           "bot_token": self.cfg.get("bot_token", ""), "bot_channel": self.cfg.get("bot_channel", ""),
+                           "bot_owner": self.cfg.get("bot_owner", ""), "bot_panel": self.cfg.get("bot_panel", "")},
+                          f, ensure_ascii=False, indent=1)
+        except Exception:
+            pass
+
+    # -- 設定
+    def _norm_instances(self):
+        ins = list(self.cfg.get("instances") or [])
+        defaults = default_config()["instances"]
+        while len(ins) < 3:
+            ins.append(dict(defaults[len(ins)]))
+        for it in ins:
+            if it.get("role") not in ROLES:
+                it["role"] = ROLE_OFF
+        self.cfg["instances"] = ins[:3]
+
+    def serial(self, idx):
+        return self.cfg["instances"][idx]["serial"]
+
+    def running(self, idx):
+        w = self.workers.get(idx)
+        return bool(w and w.is_alive())
+
+    # -- ログ/状態コールバック
+    def log(self, serial, msg):
+        line = "[%s] %s %s" % (now_str(), serial.replace("emulator-", "emu"), msg)
+        self.logs.append(line)
+
+    def _status_cb(self, serial, text):
+        self.status[serial] = text.split(" | ", 2)[-1]     # 「役割 | 周回 | 内容」の内容だけ表示
+
+    def _done_cb(self, serial):
+        with self.lock:
+            for i, w in list(self.workers.items()):
+                if w.serial == serial and not w.is_alive():
+                    self.last_lap[i] = w.lap
+                    if w.quest_only:
+                        self.qo_last[i] = "%s %s" % ("停止しました" + ("(%d回完了)" % w.qo_count if w.qo_count else ""), now_str()[:5])
+                    self.workers.pop(i, None)
+
+    # -- Discord Bot(操作)
+    def status_text(self):
+        lines = ["📊 **状況**  クエスト: %s / 宝箱アイテム: %s / ホスト交代: %s" % (
+            self.cfg.get("monster") or "(ショートカット)", "ON" if self.cfg.get("item_on") else "OFF",
+            "%d周ごと" % self.cfg.get("rotate_n", 0) if self.cfg.get("rotate_n") else "なし")]
+        for i, it in enumerate(self.cfg["instances"]):
+            run = self.running(i)
+            w = self.workers.get(i)
+            lines.append("%s %s %s %s" % ("①②③"[i], it["role"], "(%d周)" % (w.lap if w else self.last_lap.get(i, 0)),
+                                         self.status.get(it["serial"], "待機中") if run else "停止中"))
+        return "\n".join(lines)
+
+    def status_images(self):
+        out = []
+        for i in range(3):
+            if self.running(i):
+                d = self.shot(i)
+                if d:
+                    out.append(("%s.jpg" % "①②③"[i], d))
+        return out
+
+    def start_bot(self):
+        if getattr(self, "bot", None):
+            self.bot.stop_ev.set()
+            self.bot = None
+        t, ch, ow = self.cfg.get("bot_token", ""), self.cfg.get("bot_channel", ""), self.cfg.get("bot_owner", "")
+        if t and ch and ow:
+            self.bot = DiscordBot(self, t, ch, ow)
+            self.bot.start()
+
+    def bot_status(self):
+        if not self.cfg.get("bot_token"):
+            return "未設定"
+        b = getattr(self, "bot", None)
+        return b.status if b else "停止中"
+
+    def set_bot(self, token=None, channel=None, owner=None):
+        with self.lock:
+            if token is not None and str(token).strip():
+                self.cfg["bot_token"] = str(token).strip()
+            if channel is not None and str(channel).strip():
+                if not re.fullmatch(r"\d{15,25}", str(channel).strip()):
+                    return {"ok": False, "msg": "チャンネルIDは数字です"}
+                self.cfg["bot_channel"] = str(channel).strip()
+                self.cfg["bot_panel"] = ""
+            if owner is not None and str(owner).strip():
+                if not re.fullmatch(r"\d{15,25}", str(owner).strip()):
+                    return {"ok": False, "msg": "ユーザーIDは数字です"}
+                self.cfg["bot_owner"] = str(owner).strip()
+            self._save_user_state()
+        self.start_bot()
+        return {"ok": True}
+
+    def clear_bot(self):
+        with self.lock:
+            for k in ("bot_token", "bot_channel", "bot_owner", "bot_panel"):
+                self.cfg[k] = ""
+            self._save_user_state()
+        self.start_bot()
+        return {"ok": True, "msg": "Discord操作を解除しました"}
+
+    def bot_test(self):
+        b = getattr(self, "bot", None)
+        if not b:
+            return {"ok": False, "msg": "未設定です"}
+        time.sleep(1.5)
+        ok = b.send("✅ 書庫周回ツールに接続しました。`!help` でコマンド一覧を表示します。")
+        return {"ok": ok, "msg": "送信しました。Discordを確認してください" if ok else "送信に失敗: " + b.status}
+
+    # -- 停止検知(Discord通知)・ホスト交代
+    def _num(self, serial):
+        for i, it in enumerate(self.cfg["instances"]):
+            if it["serial"] == serial:
+                return "①②③"[i]
+        return "?"
+
+    def notify(self, text, images=None):
+        url = self.cfg.get("discord_url", "")
+        if not url:
+            return False
+        threading.Thread(target=lambda: discord_notify(url, text, images), daemon=True).start()
+        return True
+
+    def _stuck_cb(self, serial, screen, idle, img):
+        imgs = []
+        for w in list(self.workers.values()):          # 全台の最後の画面を添付
+            if w.last_img is not None:
+                ok, buf = cv2.imencode(".jpg", w.last_img, [cv2.IMWRITE_JPEG_QUALITY, 70])
+                if ok:
+                    imgs.append(("%s.jpg" % self._num(w.serial), buf.tobytes()))
+        self.notify("⚠ 書庫周回を停止しました\n%s が「%s」で %d分以上止まっていました。\nクエスト: %s"
+                    % (self._num(serial), screen, int(idle // 60), self.cfg.get("monster") or "(ショートカット)"), imgs)
+        self.log("全体", "停止検知のため全台を停止します")
+        self.stop_all()
+
+    def _rotate_cb(self, serial):
+        """ホストが規定周回を終えた時に呼ばれる。交代できる相手がいれば交代処理を始めてTrue"""
+        with self.lock:
+            order = [i for i, it in enumerate(self.cfg["instances"])]
+            cur = next((i for i in order if self.cfg["instances"][i]["serial"] == serial), None)
+            if cur is None:
+                return False
+            nxt = None
+            for k in range(1, 3):
+                j = (cur + k) % 3
+                if self.cfg["instances"][j]["role"] != ROLE_OFF:
+                    nxt = j
+                    break
+            if nxt is None:
+                return False
+        threading.Thread(target=self._do_rotate, args=(cur, nxt), daemon=True).start()
+        return True
+
+    def _do_rotate(self, old, new):
+        self.log("全体", "ホスト交代: %s → %s" % ("①②③"[old], "①②③"[new]))
+        for i in (old, new):
+            w = self.workers.get(i)
+            if w:
+                w.stop_ev.set()
+        for i in (old, new):
+            w = self.workers.get(i)
+            if w and w is not threading.current_thread():
+                w.join(timeout=15)
+        with self.lock:
+            self.cfg["instances"][old]["role"] = ROLE_GUEST
+            self.cfg["instances"][new]["role"] = ROLE_HOST
+            save_config(self.cfg)
+        self.start(old)
+        self.start(new)
+
+    def show_native_mini(self):
+        """枠なし・常に手前の小さなミニ表示(tkinter)を出す。出せなければFalse"""
+        if not NATIVE_MINI_OK:
+            return False
+        if self.native_mini is not None and self.native_mini.alive and not self.native_mini.closing:
+            return True
+        self.mini_active = True
+        self.bye_at = 0
+        self.native_mini = NativeMini(self, self._mini_back)
+        self.native_mini.start()
+        return True
+
+    def _mini_back(self):
+        """ミニ表示の「元に戻す」: 通常のブラウザ画面を開く"""
+        self.cfg["last_view"] = "normal"
+        save_config(self.cfg)
+        self.bye_at = 0
+        self.last_local_poll = 0
+        try:
+            open_app_window("http://127.0.0.1:%d/" % WEB_PORT, "1500,660")
+        finally:
+            self.mini_active = False
+
+    def set_rotate(self, n):
+        with self.lock:
+            self.cfg["rotate_n"] = max(0, min(99, int(n)))
+            self._save_user_state()
+            for w in self.workers.values():
+                w.rotate_n = self.cfg["rotate_n"]
+        return {"ok": True}
+
+    def set_notify(self, url=None, stuck_min=None):
+        with self.lock:
+            if url is not None and str(url).strip():
+                u = str(url).strip()
+                if not u.startswith(("https://discord.com/api/webhooks/", "https://discordapp.com/api/webhooks/")):
+                    return {"ok": False, "msg": "DiscordのWebhook URLではありません"}
+                self.cfg["discord_url"] = u
+            if stuck_min is not None:
+                self.cfg["stuck_min"] = max(0, min(240, int(stuck_min)))
+                for w in self.workers.values():
+                    w.stuck_s = self.cfg["stuck_min"] * 60
+            self._save_user_state()
+        return {"ok": True}
+
+    def clear_discord(self):
+        with self.lock:
+            self.cfg["discord_url"] = ""
+            self._save_user_state()
+        return {"ok": True, "msg": "Discord通知を解除しました"}
+
+    def notify_test(self):
+        if not self.cfg.get("discord_url"):
+            return {"ok": False, "msg": "Webhook URLが未設定です"}
+        ok = discord_notify(self.cfg["discord_url"], "✅ 書庫周回ツールからのテスト通知です")
+        return {"ok": ok, "msg": "送信しました" if ok else "送信に失敗しました(URLとネット接続を確認)"}
+
+    # -- 操作
+    # -- 絆メーター: 全台MAX → 停止 → (入れ替えツールがアカウント入れ替え) → お知らせOKでホームへ → 再開
+    HOME_BOOT_WAIT = 20        # 入れ替え直後、起動を待つ秒数
+    HOME_BOOT_LIMIT = 480      # ホームに着くまでの最大秒数
+
+    @staticmethod
+    def _hand_path(name):
+        return os.path.join(handoff_dir(), name)
+
+    def _hand_read(self, name):
+        p = self._hand_path(name)
+        if not os.path.exists(p):
+            return None
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                j = json.load(f)
+        except Exception:
+            j = {}
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+        return j if isinstance(j, dict) else {}
+
+    def _hand_write(self, name, obj):
+        try:
+            os.makedirs(handoff_dir(), exist_ok=True)
+            p = self._hand_path(name)
+            with open(p + ".tmp", "w", encoding="utf-8") as f:
+                json.dump(obj, f, ensure_ascii=False)
+            os.replace(p + ".tmp", p)
+        except OSError:
+            pass
+
+    def _handoff_loop(self):
+        while not self.quit_ev.is_set():
+            try:
+                self._handoff_poll()
+            except Exception:
+                pass
+            self.quit_ev.wait(1.0)
+
+    def _handoff_poll(self):
+        j = self._hand_read("command.json")
+        if j is not None and j.get("cmd") == "stop_for_swap":
+            self._swap_stop(j)
+        j = self._hand_read("swapped.json")
+        if j is not None:
+            self._swap_finished(j, True)
+        j = self._hand_read("swap_failed.json")
+        if j is not None:
+            self._swap_finished(j, False)
+        ctx = self.swap_ctx
+        if ctx and time.time() - ctx["t"] > 1800:        # 入れ替えが終わらないまま長く経った
+            self.swap_ctx = None
+            self.notify("⚠ アカウント入れ替えの完了が確認できないため、待つのをやめました(周回は停止したままです)")
+
+    def _swap_stop(self, j):
+        sid = str(j.get("id", ""))
+        with self.lock:
+            idxs = [i for i in range(3) if self.running(i)]
+            if not self.cfg.get("kizuna_on") or self.swap_ctx or not idxs:
+                self._hand_write("stopped.json", {"id": sid, "refused": True})
+                return
+            self.swap_ctx = {"id": sid, "idxs": idxs, "t": time.time()}
+        self.log("全体", "全台の絆メーターがMAX → 全台を停止してアカウントを入れ替えます")
+        self.notify("💖 3台とも絆メーターがMAXになりました。周回を停止して、アカウントを入れ替えます")
+        self.stop_all()
+        t0 = time.time()
+        while time.time() - t0 < 30 and any(self.running(i) for i in range(3)):
+            time.sleep(0.3)
+        self._hand_write("stopped.json", {"id": sid})
+
+    def _swap_finished(self, j, ok):
+        ctx = self.swap_ctx
+        if not ctx or str(j.get("id", "")) != ctx["id"]:
+            return
+        if not ok:
+            self.swap_ctx = None
+            self.log("全体", "アカウントの入れ替えに失敗したため、停止したままにします")
+            self.notify("⚠ アカウントの入れ替えに失敗しました。周回は停止したままです。\n%s" % j.get("msg", ""))
+            return
+        threading.Thread(target=self._resume_after_swap, args=(ctx,), daemon=True).start()
+
+    def _boot_to_home(self, idx):
+        """入れ替え後のゲームを、お知らせのOKなどを押しながらホームまで進める。ホームに着いたらTrue"""
+        serial = self.serial(idx)
+        dev = Device(self.cfg.get("adb"), serial)
+        self.status[serial] = "入れ替え後の起動待ち"
+        if self.quit_ev.wait(self.HOME_BOOT_WAIT):
+            return False
+        t0 = time.time()
+        homes = 0
+        blind = 0
+        thr = self.m.t["ok_news"][2]
+        while time.time() - t0 < self.HOME_BOOT_LIMIT and not self.quit_ev.is_set():
+            try:
+                img = dev.screenshot()
+            except Exception:
+                img = None
+            if img is None:
+                self.quit_ev.wait(2.0)
+                continue
+            self.boot_imgs[idx] = img
+            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+            scr = self.m.detect(gray)
+            if scr == "home":
+                homes += 1
+                self.status[serial] = "ホームに到着"
+                if homes >= 2:               # 一瞬だけホームに見える画面を除く
+                    return True
+                self.quit_ev.wait(1.2)
+                continue
+            homes = 0
+            sc, pos = self.m.best(gray, "ok_news")
+            tw, th = self.m.size("ok_news")
+            if sc < thr:                    # 画像で見つからなくても、オレンジ色のボタンの形で探す
+                found = self.m.find_orange_ok(img)
+                if found:
+                    pos, (tw, th) = found[0], found[1]
+                    sc = thr
+            if sc >= thr:
+                dev.tap(pos[0] + random.uniform(-tw * 0.2, tw * 0.2), pos[1] + random.uniform(-th * 0.2, th * 0.2))
+                self.status[serial] = "お知らせのOKを押しています"
+                self.log(serial, "お知らせのOKを押す")
+                self.quit_ev.wait(1.8)
+                continue
+            self.status[serial] = "画面をタップしてホームへ"
+            blind += 1
+            if blind % 25 == 0:         # OKが見つからないまま長く続く → 画面を保存(原因調べ用)
+                try:
+                    os.makedirs(DEBUG_DIR, exist_ok=True)
+                    fn = "boot_%s_%s.png" % (serial.replace(":", "-"), datetime.datetime.now().strftime("%H%M%S"))
+                    cv2.imwrite(os.path.join(DEBUG_DIR, fn), img)
+                    self.log(serial, "OKボタンが見つからない画面が続いています debug/" + fn)
+                except Exception:
+                    pass
+            dev.tap(216 + random.randint(-30, 30), 500 + random.randint(-40, 40))
+            self.quit_ev.wait(2.0)
+        return False
+
+    def _resume_after_swap(self, ctx):
+        idxs = ctx["idxs"]
+        self.log("全体", "入れ替え完了 → 各台をホームまで進めます")
+        self.notify("🔄 アカウントを入れ替えました。各台をホームまで進めます")
+        results = {}
+
+        def work(i):
+            results[i] = self._boot_to_home(i)
+        ths = [threading.Thread(target=work, args=(i,), daemon=True) for i in idxs]
+        for t in ths:
+            t.start()
+        for t in ths:
+            t.join()
+        if self.quit_ev.is_set():
+            return
+        self.swap_ctx = None
+        if all(results.get(i) for i in idxs):
+            self.log("全体", "全台がホームに着きました → 周回を再開します")
+            self.notify("▶ 全台がホームに着きました。周回を再開します")
+            for i in idxs:
+                self.start(i)
+        else:
+            bad = [i for i in idxs if not results.get(i)]
+            imgs = []
+            for i in bad:
+                im = self.boot_imgs.get(i)
+                if im is not None:
+                    ok, buf = cv2.imencode(".jpg", im, [cv2.IMWRITE_JPEG_QUALITY, 70])
+                    if ok:
+                        imgs.append(("%s.jpg" % "①②③"[i], buf.tobytes()))
+            self.log("全体", "ホームに着けない台があるため、周回は再開しません")
+            self.notify("⚠ ホームに着けない台があります(%s)。周回は停止したままです" % "".join("①②③"[i] for i in bad), imgs)
+
+    def set_role(self, idx, role):
+        if role not in ROLES:
+            return {"ok": False, "msg": "役割が不正です"}
+        with self.lock:
+            if self.running(idx):
+                return {"ok": False, "msg": "動作中は役割を変えられません(先に停止)"}
+            self.cfg["instances"][idx]["role"] = role
+            save_config(self.cfg)
+        return {"ok": True}
+
+    def start(self, idx):
+        with self.lock:
+            it = self.cfg["instances"][idx]
+            if self.running(idx):
+                return {"ok": True, "msg": "すでに動作中です"}
+            if it["role"] == ROLE_OFF:
+                return {"ok": False, "msg": "%d台目は「停止」になっています" % (idx + 1)}
+            settings = {"adb": self.cfg.get("adb"), "monster": self.cfg.get("monster", ""), "item_on": self.cfg.get("item_on", False),
+                        "kizuna_on": self.cfg.get("kizuna_on", False), "stuck_min": self.cfg.get("stuck_min", 10), "rotate_n": self.cfg.get("rotate_n", 5),
+                        "coords": self.cfg.get("coords") or {}}
+            w = Worker(it["serial"], it["role"], settings, self.m, self.log, self._status_cb, self._done_cb)
+            w.stuck_cb = self._stuck_cb
+            w.rotate_cb = self._rotate_cb
+            self.workers[idx] = w
+            self.status[it["serial"]] = "開始中…"
+            w.start()
+        return {"ok": True}
+
+    # ---- 自動更新
+    def update_check(self):
+        info = upd_check(UPDATE_NAME, APP_VERSION)
+        with self.lock:
+            self.upd = info if info.get("ok") else dict(self.upd, msg=info.get("msg", ""), checked=time.time())
+            if info.get("ok"):
+                self.upd["checked"] = time.time()
+                self.upd["msg"] = ""
+        return info
+
+    def update_apply(self):
+        info = dict(self.upd)
+        if not info.get("new"):
+            info = self.update_check()
+        if not info.get("ok") or not info.get("new"):
+            return {"ok": False, "msg": info.get("msg") or "すでに最新です"}
+        self.stop_all()
+        time.sleep(1.5)
+        r = upd_apply(UPDATE_NAME, info)
+        if not r.get("ok"):
+            return r
+        self.log("全体", "v%s に更新しました。再起動します" % info.get("latest"))
+        threading.Timer(1.0, self._restart_now).start()
+        return {"ok": True, "msg": "v%s に更新しました。再起動します" % info.get("latest")}
+
+    def _restart_now(self):
+        try:
+            upd_restart()
+        finally:
+            os._exit(0)
+
+    def _update_loop(self):
+        time.sleep(6)
+        first = True
+        while not self.quit_ev.is_set():
+            info = self.update_check()
+            if (first and info.get("ok") and info.get("new") and self.cfg.get("auto_update", True)
+                    and not os.environ.get("MONST_JUST_UPDATED") and upd_script_path()
+                    and not any(self.running(i) for i in range(3))):
+                self.update_apply()
+            first = False
+            if self.quit_ev.wait(4 * 3600):
+                break
+
+    def set_auto_update(self, on):
+        self.cfg["auto_update"] = bool(on)
+        save_config(self.cfg)
+        return {"ok": True}
+
+    def set_qo_mode(self, mode):
+        """その他タブの周回機能を選ぶ(同時に1つだけ。""でOFF)"""
+        mode = (mode or "").strip()
+        with self.lock:
+            if any(w.quest_only and w.is_alive() for w in self.workers.values()):
+                return {"ok": False, "msg": "動作中は切り替えられません(先に停止)"}
+            if mode and mode not in QO_IDS:
+                return {"ok": False}
+            self.cfg["qo_mode"] = mode
+            save_config(self.cfg)
+        return {"ok": True}
+
+    def start_quest_only(self, idxs):
+        """その他タブ: 選んだ周回機能で、指定の台を動かす(停止するまで続く)"""
+        mode = self.cfg.get("qo_mode") or ""
+        if not mode:
+            return {"ok": False, "msg": "周回機能をONにしてください"}
+        started, busy = [], []
+        with self.lock:
+            for i in idxs:
+                if not isinstance(i, int) or not 0 <= i < 3:
+                    continue
+                if self.running(i):
+                    busy.append(i + 1)
+                    continue
+                it = self.cfg["instances"][i]
+                settings = {"adb": self.cfg.get("adb"), "kizuna_on": self.cfg.get("kizuna_on", False),
+                            "stuck_min": self.cfg.get("stuck_min", 10), "coords": self.cfg.get("coords") or {}}
+                w = Worker(it["serial"], ROLE_GUEST, settings, self.m, self.log, self._status_cb, self._done_cb)
+                w.quest_only = True
+                w.qo_mode = mode
+                w.stuck_cb = self._stuck_cb
+                self.workers[i] = w
+                self.status[it["serial"]] = "開始中…"
+                self.qo_last.pop(i, None)
+                w.start()
+                started.append(i + 1)
+        if not started:
+            return {"ok": False, "msg": ("%s台目は動作中です" % "・".join(map(str, busy))) if busy else "対象の台がありません"}
+        msg = "%s台目を開始しました" % "・".join(map(str, started))
+        if busy:
+            msg += "(%s台目は動作中のため除く)" % "・".join(map(str, busy))
+        return {"ok": True, "msg": msg}
+
+    def stop_quest_only(self):
+        with self.lock:
+            for w in self.workers.values():
+                if w.quest_only and w.is_alive():
+                    w.stop_ev.set()
+        return {"ok": True, "msg": "停止します"}
+
+    def stop(self, idx):
+        with self.lock:
+            w = self.workers.get(idx)
+            if w:
+                w.stop_ev.set()
+        return {"ok": True}
+
+    def start_all(self):
+        roles = [it["role"] for it in self.cfg["instances"]]
+        warn = ""
+        if roles.count(ROLE_HOST) != 1 and ROLE_GUEST in roles:
+            warn = "ホストが1台ではありません"
+        n = 0
+        for i in range(3):
+            r = self.start(i)
+            if r.get("ok") and self.cfg["instances"][i]["role"] != ROLE_OFF:
+                n += 1
+        return {"ok": True, "msg": warn or "%d台を開始しました" % n}
+
+    def stop_all(self):
+        for i in range(3):
+            self.stop(i)
+        return {"ok": True, "msg": "停止します"}
+
+    def set_monster(self, monster, attr="", diff=""):
+        with self.lock:
+            self.cfg["monster"] = (monster or "").strip()
+            self.cfg["pick"] = {"attr": attr or "", "diff": diff or ""}
+            save_config(self.cfg)
+            if self.cfg["monster"]:      # 履歴: 同じクエストは先頭に移動、最大5件
+                self.history = [h for h in self.history if h.get("monster") != self.cfg["monster"]]
+                self.history.insert(0, {"monster": self.cfg["monster"], "attr": attr or "", "diff": diff or ""})
+                self.history = self.history[:5]
+            self._save_user_state()
+            for w in self.workers.values():
+                w.change_monster(self.cfg["monster"])
+        return {"ok": True}
+
+    def set_item(self, on):
+        with self.lock:
+            self.cfg["item_on"] = bool(on)
+            save_config(self.cfg)
+            self._save_user_state()
+            for w in self.workers.values():
+                w.set_item(self.cfg["item_on"])
+        return {"ok": True}
+
+    def set_kizuna(self, on):
+        with self.lock:
+            self.cfg["kizuna_on"] = bool(on)
+            save_config(self.cfg)
+            self._save_user_state()
+            for w in self.workers.values():
+                w.set_kizuna(self.cfg["kizuna_on"])
+        return {"ok": True}
+
+    def update_quests(self):
+        with self.lock:
+            if self.updating:
+                return {"ok": True, "msg": "更新中です"}
+            self.updating = True
+            self.update_msg = ""
+
+        def job():
+            msg = ""
+            try:
+                res = fetch_gamewith()
+                if len(res) < 20:
+                    msg = ("一覧を%d件しか読み取れませんでした。一覧は変更していません"
+                           "(debug/gamewith_page.html を確認)" % len(res))
+                else:
+                    save_quests(res)
+                    qs = sort_quests(load_quests())
+                    with self.lock:
+                        self.quests = qs
+                        self.quests_rev += 1
+                    msg = "クエスト一覧を更新しました(%d件)" % len(res)
+            except Exception as e:
+                msg = "一覧の取得に失敗: %s" % e
+            self.log("-", msg)
+            with self.lock:
+                self.update_msg = msg
+                self.updating = False
+        threading.Thread(target=job, daemon=True).start()
+        return {"ok": True, "msg": "GameWithから取得中…"}
+
+    def save_settings(self, data):
+        with self.lock:
+            if any(self.running(i) for i in range(3)):
+                return {"ok": False, "msg": "動作中は設定を変更できません(先に停止)"}
+            adb = (data.get("adb") or "").strip()
+            if adb:
+                self.cfg["adb"] = adb
+            ser = data.get("serials")
+            if isinstance(ser, list) and len(ser) == 3 and all(isinstance(s, str) and s.strip() for s in ser):
+                for i in range(3):
+                    self.cfg["instances"][i]["serial"] = ser[i].strip()
+            if "allow_lan" in data:
+                self.cfg["allow_lan"] = bool(data["allow_lan"])
+            save_config(self.cfg)
+        return {"ok": True, "msg": "保存しました"}
+
+    @staticmethod
+    def _key_path():
+        base = os.environ.get("APPDATA") or os.path.expanduser("~")
+        return os.path.join(base, "shoko_loop", "access_key.txt")
+
+    def _load_key(self):
+        try:
+            with open(self._key_path(), "r", encoding="utf-8") as f:
+                k = f.read().strip()
+            return k if re.fullmatch(r"[A-Za-z0-9_\-]{8,64}", k) else ""
+        except Exception:
+            return ""
+
+    def _store_key(self, k):
+        self.cfg["key"] = k
+        save_config(self.cfg)
+        try:
+            os.makedirs(os.path.dirname(self._key_path()), exist_ok=True)
+            with open(self._key_path(), "w", encoding="utf-8") as f:
+                f.write(k)
+        except Exception:
+            pass
+
+    def new_key(self):
+        with self.lock:
+            self._store_key(secrets.token_urlsafe(12))
+        return {"ok": True, "msg": "キーを再発行しました(スマホは新しいリンクで開き直してください)"}
+
+    def set_key(self, k):
+        k = (k or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_\-]{8,64}", k):
+            return {"ok": False, "msg": "キーは半角英数字と - _ で8〜64文字にしてください"}
+        with self.lock:
+            self._store_key(k)
+        return {"ok": True, "msg": "キーを変更しました"}
+
+    def kb_normal(self):
+        for i in range(3):
+            if self.running(i) and self.cfg["instances"][i]["role"] == ROLE_HOST:
+                return {"ok": False, "msg": "ホスト動作中は切り替えられません(先に停止)"}
+        for it in self.cfg["instances"]:
+            threading.Thread(target=restore_normal_ime, args=(self.cfg["adb"], it["serial"], self.log), daemon=True).start()
+        return {"ok": True, "msg": "通常のキーボードに戻しています(ログを確認)"}
+
+    def setup_kb(self):
+        hosts = [it["serial"] for it in self.cfg["instances"] if it["role"] == ROLE_HOST]
+        if not hosts:
+            return {"ok": False, "msg": "ホストの台がありません"}
+        for s in hosts:
+            threading.Thread(target=setup_adbkeyboard, args=(self.cfg["adb"], s, self.log), daemon=True).start()
+        return {"ok": True, "msg": "ADBKeyboardを設定中(ログを確認)"}
+
+    bye_at = 0
+    mini_active = False          # 枠なしのミニ表示を出している間は、ブラウザの画面が無くても終了しない
+    native_mini = None
+    last_local_poll = 0
+
+    def shutdown(self):
+        for w in list(self.workers.values()):
+            w.stop_ev.set()
+        for w in list(self.workers.values()):
+            w.join(timeout=3)
+
+    # -- 画面(スマホ表示用JPEG)
+    def shot(self, idx, fresh=False):
+        """fresh=True: 手で操作する画面用(大きめ・キャッシュ短め・最新の画面を撮る)"""
+        cache = self.shot_cache if not fresh else self.shot_cache_z
+        ttl = 0.25 if fresh else 0.8
+        c = cache.get(idx)
+        if c and time.time() - c[0] < ttl:
+            return c[1]
+        with self.shot_locks[idx]:
+            c = cache.get(idx)
+            if c and time.time() - c[0] < ttl:
+                return c[1]
+            img = None
+            w = self.workers.get(idx)
+            if not fresh and w and w.is_alive() and w.last_img is not None and time.time() - w.last_img_ts < 4:
+                img = w.last_img
+            else:
+                try:
+                    img = Device(self.cfg.get("adb"), self.serial(idx)).screenshot()
+                except Exception:
+                    img = None
+            if img is None:
+                return None
+            size = (360, 640) if fresh else (270, 480)
+            small = cv2.resize(img, size, interpolation=cv2.INTER_AREA)
+            ok, buf = cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, 70 if fresh else 62])
+            if not ok:
+                return None
+            data = buf.tobytes()
+            cache[idx] = (time.time(), data)
+            return data
+
+    # -- スマホからの手動操作(タップ・スワイプ・戻る)
+    def hold(self, idx, on):
+        w = self.workers.get(idx)
+        if w:
+            w.hold_until = time.time() + 20 if on else 0.0
+        return {"ok": True}
+
+    def manual(self, idx, kind, d):
+        try:
+            dev = Device(self.cfg.get("adb"), self.serial(idx))
+            def cl(v, hi):
+                return max(0, min(hi, int(float(v))))
+            if kind == "tap":
+                dev.tap(cl(d.get("x"), 431), cl(d.get("y"), 767))
+            elif kind == "swipe":
+                dev.swipe(cl(d.get("x1"), 431), cl(d.get("y1"), 767), cl(d.get("x2"), 431), cl(d.get("y2"), 767),
+                          max(80, min(1500, int(float(d.get("ms", 300))))))
+            elif kind == "back":
+                dev.keyevent(4)
+            else:
+                return {"ok": False, "msg": "不明な操作です"}
+        except Exception as e:
+            return {"ok": False, "msg": "操作できませんでした: %s" % e}
+        w = self.workers.get(idx)
+        if w and w.is_alive():
+            w.hold_until = time.time() + 20       # 手で触ったので、自動操作はしばらく休む
+        self.shot_cache_z.pop(idx, None)
+        return {"ok": True}
+
+    # -- 状態(UIへ)
+    def state(self, local=False):
+        with self.lock:
+            inst = []
+            for i, it in enumerate(self.cfg["instances"]):
+                run = self.running(i)
+                w = self.workers.get(i)
+                inst.append({
+                    "idx": i, "serial": it["serial"], "role": it["role"], "running": run,
+                    "status": self.status.get(it["serial"], "待機中") if run else "待機中",
+                    "lap": (w.lap if w else self.last_lap.get(i, 0)),
+                    "qo": bool(w and w.quest_only and run),
+                    "qo_last": self.qo_last.get(i, ""),
+                })
+            return {
+                "version": APP_VERSION, "port": WEB_PORT,
+                "instances": inst,
+                "update": {"cur": APP_VERSION, "new": bool(self.upd.get("new")), "latest": self.upd.get("latest", ""),
+                           "can": bool(self.upd.get("can")), "msg": self.upd.get("msg", ""), "checked": self.upd.get("checked", 0)},
+                "auto_update": bool(self.cfg.get("auto_update", True)),
+                "qo_mode": self.cfg.get("qo_mode", "quest"),
+                "qo_modes": [{"id": m[0], "name": m[1], "desc": m[2], "temp": m[3]} for m in QO_MODES],
+                "monster": self.cfg.get("monster", ""), "pick": self.cfg.get("pick") or {}, "item_on": bool(self.cfg.get("item_on")), "kizuna_on": bool(self.cfg.get("kizuna_on")), "history": self.history,
+                "rotate_n": self.cfg.get("rotate_n", 5), "stuck_min": self.cfg.get("stuck_min", 10),
+                "discord_set": bool(self.cfg.get("discord_url")), "bot_status": self.bot_status(),
+                "bot_ids": [bool(self.cfg.get("bot_channel")), bool(self.cfg.get("bot_owner"))],
+                "settings": {"adb": self.cfg.get("adb", ""), "allow_lan": bool(self.cfg.get("allow_lan"))},
+                "local": bool(local),
+                "key": self.cfg.get("key", "") if local else "",
+                "diff_order": DIFF_ORDER,
+                "quest_total": len(self.quests), "quest_updated": quests_updated_str(),
+                "quests_rev": self.quests_rev,
+                "updating": self.updating, "update_msg": self.update_msg,
+                "urls": access_urls(self.cfg.get("key", "")) if local else [],
+                "logs": list(self.logs)[-120:],
+            }
+
+
+# ---------------------------------------------------------------- Webサーバ
+TAILSCALE_V4 = ipaddress.ip_network("100.64.0.0/10")
+TAILSCALE_V6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
+
+
+def ip_allowed(ip, allow_lan=False):
+    """操作を受け付ける相手: 自分自身 / Tailscale / (許可時)同じLAN"""
+    try:
+        a = ipaddress.ip_address(ip.split("%")[0])
+    except ValueError:
+        return False
+    if a.is_loopback:
+        return True
+    if a.version == 4 and a in TAILSCALE_V4:
+        return True
+    if a.version == 6 and a in TAILSCALE_V6:
+        return True
+    return bool(allow_lan and a.is_private)
+
+
+def access_urls(key=""):
+    urls, seen = [], set()
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip in seen or ip.startswith("127."):
+                continue
+            seen.add(ip)
+            a = ipaddress.ip_address(ip)
+            label = "Tailscale" if a in TAILSCALE_V4 else "LAN"
+            urls.append({"label": label, "url": "http://%s:%d/?k=%s" % (ip, WEB_PORT, key)})
+    except Exception:
+        pass
+    urls.sort(key=lambda u: 0 if u["label"] == "Tailscale" else 1)
+    try:
+        host = socket.gethostname()
+        if host:
+            urls.append({"label": "PC名(MagicDNS)", "url": "http://%s:%d/?k=%s" % (host, WEB_PORT, key)})
+    except Exception:
+        pass
+    return urls
+
+
+def key_token(key):
+    return hmac.new(b"shoko_loop_v3", (key or "").encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+KEY_PAGE = """<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>書庫周回</title><style>body{font-family:system-ui,"Yu Gothic UI",sans-serif;background:#F2F4F8;color:#1B2333;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0}
+.c{background:#fff;border-radius:20px;padding:26px;max-width:340px;box-shadow:0 6px 24px rgba(20,30,60,.1)}h1{font-size:19px;margin:0 0 10px}
+p{font-size:13px;color:#7A8499;line-height:1.6}input{width:100%;box-sizing:border-box;border:1.5px solid #E4E8F0;border-radius:12px;padding:11px;font-size:15px;margin:8px 0}
+button{width:100%;background:#4C6EF5;color:#fff;border:0;border-radius:14px;padding:13px;font-size:15px;font-weight:700}</style></head>
+<body><form class="c" onsubmit="location.href='/?k='+encodeURIComponent(document.getElementById('k').value);return false">
+<h1>アクセスキーが必要です</h1><p>PC側の「スマホ」ボタンに出るリンクから開くか、キーを入力してください。</p>
+<input id="k" type="password" autocomplete="off" placeholder="アクセスキー"><button>開く</button></form></body></html>"""
+
+
+def make_handler(ctrl):
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "ShokoLoop/" + APP_VERSION
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        # -- 共通
+        def _ip(self):
+            return self.client_address[0]
+
+        def _is_local(self):
+            try:
+                return ipaddress.ip_address(self._ip().split("%")[0]).is_loopback
+            except ValueError:
+                return False
+
+        def _send(self, code, body, ctype="application/json; charset=utf-8", headers=None):
+            if isinstance(body, (dict, list)):
+                body = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            elif isinstance(body, str):
+                body = body.encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            for k, v in (headers or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def _authed(self):
+            if self._is_local():
+                return True
+            key = ctrl.cfg.get("key") or ""
+            if not key:
+                return False
+            ck = SimpleCookie(self.headers.get("Cookie", ""))
+            tok = ck["tok"].value if "tok" in ck else ""
+            return hmac.compare_digest(tok, key_token(key))
+
+        def _cookie_hdr(self):
+            return "tok=%s; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000" % key_token(ctrl.cfg.get("key", ""))
+
+        def _gate(self):
+            if not ip_allowed(self._ip(), ctrl.cfg.get("allow_lan")):
+                self._send(403, {"ok": False, "msg": "このアドレスからは操作できません"})
+                return False
+            return True
+
+        def _json_body(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(n) if n else b"{}"
+            try:
+                d = json.loads(raw.decode("utf-8") or "{}")
+                return d if isinstance(d, dict) else {}
+            except Exception:
+                return {}
+
+        # -- GET
+        def do_GET(self):
+            if not self._gate():
+                return
+            u = urllib.parse.urlparse(self.path)
+            q = urllib.parse.parse_qs(u.query)
+            p = u.path
+            if p in ("/", "/index.html", "/mini"):
+                if self._authed():
+                    return self._send(200, INDEX_HTML, "text/html; charset=utf-8")
+                k = (q.get("k") or [""])[0]
+                key = ctrl.cfg.get("key") or ""
+                if key and k and hmac.compare_digest(k, key):     # 正しいキー付きリンク
+                    # リンクは固定のまま使える(ブックマーク可)。Cookieも保存しておく
+                    return self._send(200, INDEX_HTML, "text/html; charset=utf-8", {"Set-Cookie": self._cookie_hdr()})
+                return self._send(401, KEY_PAGE, "text/html; charset=utf-8")
+            if p == "/favicon.ico":
+                return self._send(204, b"", "image/x-icon")
+            if p == "/api/ping":
+                return self._send(200, {"app": "shoko_loop", "version": APP_VERSION})
+            if not p.startswith("/api/"):
+                return self._send(404, {"ok": False})
+            if not self._authed():
+                return self._send(401, {"ok": False, "auth": False})
+            if p == "/api/state":
+                if self._is_local():
+                    ctrl.last_local_poll = time.time()
+                return self._send(200, ctrl.state(local=self._is_local()))
+            if p == "/api/quests":
+                return self._send(200, {"quests": ctrl.quests})
+            if p == "/api/shot":
+                try:
+                    idx = int((q.get("i") or ["0"])[0])
+                    assert 0 <= idx < 3
+                except Exception:
+                    return self._send(400, {"ok": False})
+                data = ctrl.shot(idx, fresh=(q.get("z") or ["0"])[0] == "1")
+                if data is None:
+                    return self._send(204, b"", "image/jpeg")
+                return self._send(200, data, "image/jpeg")
+            return self._send(404, {"ok": False})
+
+        # -- POST
+        def do_POST(self):
+            if not self._gate():
+                return
+            if "application/json" not in (self.headers.get("Content-Type") or ""):
+                return self._send(415, {"ok": False, "msg": "JSONのみ"})
+            p = urllib.parse.urlparse(self.path).path
+            d = self._json_body()
+            if p == "/api/login":
+                key = ctrl.cfg.get("key") or ""
+                if key and hmac.compare_digest(str(d.get("key", "")), key):
+                    return self._send(200, {"ok": True}, headers={"Set-Cookie": self._cookie_hdr()})
+                return self._send(200, {"ok": False})
+            if not self._authed():
+                return self._send(401, {"ok": False, "auth": False})
+            try:
+                res = self._route(p, d)
+            except Exception as e:
+                res = {"ok": False, "msg": "エラー: %s" % e}
+            self._send(200, res)
+
+        def _idx(self, d):
+            i = d.get("idx")
+            if i == "all":
+                return "all"
+            i = int(i)
+            if not 0 <= i < 3:
+                raise ValueError("idx")
+            return i
+
+        def _route(self, p, d):
+            if p == "/api/role":
+                return ctrl.set_role(self._idx(d), str(d.get("role")))
+            if p == "/api/start":
+                i = self._idx(d)
+                return ctrl.start_all() if i == "all" else ctrl.start(i)
+            if p == "/api/stop":
+                i = self._idx(d)
+                return ctrl.stop_all() if i == "all" else ctrl.stop(i)
+            if p in ("/api/update_check", "/api/update_apply", "/api/auto_update"):
+                if not self._is_local():
+                    return {"ok": False, "msg": "PC上の画面からのみ"}
+                if p == "/api/auto_update":
+                    return ctrl.set_auto_update(bool(d.get("on")))
+                if p == "/api/update_apply":
+                    return ctrl.update_apply()
+                r = ctrl.update_check()
+                return {"ok": bool(r.get("ok")), "new": bool(r.get("new")), "latest": r.get("latest", ""),
+                        "msg": r.get("msg") or ("新しい版 v%s があります" % r.get("latest") if r.get("new") else "最新です(v%s)" % APP_VERSION)}
+            if p == "/api/qo_mode":
+                return ctrl.set_qo_mode(str(d.get("mode", "")))
+            if p == "/api/quest_only":
+                if d.get("action") == "stop":
+                    return ctrl.stop_quest_only()
+                return ctrl.start_quest_only([x for x in (d.get("idxs") or []) if isinstance(x, int)])
+            if p == "/api/rotate":
+                return ctrl.set_rotate(d.get("n", 0))
+            if p in ("/api/bot_settings", "/api/bot_test", "/api/bot_clear"):
+                if not self._is_local():
+                    return {"ok": False, "msg": "PC上の画面からのみ"}
+                if p == "/api/bot_test":
+                    return ctrl.bot_test()
+                if p == "/api/bot_clear":
+                    return ctrl.clear_bot()
+                return ctrl.set_bot(d.get("token"), d.get("channel"), d.get("owner"))
+            if p in ("/api/notify_settings", "/api/discord_test", "/api/discord_clear"):
+                if not self._is_local():
+                    return {"ok": False, "msg": "PC上の画面からのみ"}
+                if p == "/api/discord_test":
+                    return ctrl.notify_test()
+                if p == "/api/discord_clear":
+                    return ctrl.clear_discord()
+                return ctrl.set_notify(d.get("url"), d.get("stuck_min"))
+            if p in ("/api/tap", "/api/swipe", "/api/back"):
+                idx = self._idx(d)
+                if not isinstance(idx, int):
+                    return {"ok": False, "msg": "台の指定が不正です"}
+                return ctrl.manual(idx, p[5:], d)
+            if p == "/api/hold":
+                idx = self._idx(d)
+                if not isinstance(idx, int):
+                    return {"ok": False}
+                return ctrl.hold(idx, bool(d.get("on")))
+            if p == "/api/kizuna":
+                return ctrl.set_kizuna(bool(d.get("on")))
+            if p == "/api/item":
+                return ctrl.set_item(bool(d.get("on")))
+            if p == "/api/monster":
+                return ctrl.set_monster(str(d.get("monster", "")), str(d.get("attr", "")), str(d.get("diff", "")))
+            if p == "/api/quests/update":
+                return ctrl.update_quests()
+            if p == "/api/settings":
+                if "key" in d:
+                    if not self._is_local():
+                        return {"ok": False, "msg": "キーの変更はPC上の画面からのみできます"}
+                    r = ctrl.set_key(d["key"])
+                    if not r["ok"]:
+                        return r
+                return ctrl.save_settings(d)
+            if p == "/api/newkey":
+                if not self._is_local():
+                    return {"ok": False, "msg": "キーの再発行はPC上の画面からのみできます"}
+                return ctrl.new_key()
+            if p == "/api/kbnormal":
+                return ctrl.kb_normal()
+            if p == "/api/adbkb":
+                return ctrl.setup_kb()
+            if p == "/api/open_debug":
+                if not self._is_local():
+                    return {"ok": False, "msg": "PC上の画面からのみ開けます"}
+                try:
+                    os.makedirs(DEBUG_DIR, exist_ok=True)
+                    os.startfile(DEBUG_DIR)  # Windowsのみ
+                    return {"ok": True, "msg": "開きました"}
+                except Exception as e:
+                    return {"ok": False, "msg": "開けませんでした: %s" % e}
+            if p == "/api/open_window":      # 通常⇄ミニは別ウィンドウ(位置はブラウザが別々に記憶する)
+                if not self._is_local():
+                    return {"ok": False, "msg": "PC上の画面からのみ"}
+                mini = d.get("kind") == "mini"
+                ctrl.cfg["last_view"] = "mini" if mini else "normal"
+                save_config(ctrl.cfg)
+                ctrl.bye_at = 0
+                ctrl.last_local_poll = 0
+                if mini and ctrl.show_native_mini():       # 枠なし・常に手前のミニ表示
+                    return {"ok": True}
+                ctrl.mini_active = False
+                url = "http://127.0.0.1:%d/%s" % (WEB_PORT, "mini" if mini else "")
+                ok = open_app_window(url, "870,165" if mini else "1500,660")
+                return {"ok": bool(ok)}
+            if p == "/api/pin_mini":     # ミニ表示の窓を「常に手前」にする(LDPlayerの窓の上に出し続ける)
+                if self._is_local():
+                    threading.Thread(target=pin_window_topmost, args=("書庫周回ミニ",), daemon=True).start()
+                return {"ok": True}
+            if p == "/api/bye":      # PC上のウィンドウが閉じられた → 少し待って(再読込でなければ)終了
+                if self._is_local():
+                    ctrl.bye_at = time.time()
+                return {"ok": True}
+            if p == "/api/quit":
+                threading.Thread(target=lambda: (time.sleep(0.3), ctrl.quit_ev.set()), daemon=True).start()
+                return {"ok": True}
+            return {"ok": False, "msg": "不明な操作"}
+
+    return Handler
+
+
+class _Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = (os.name != "nt")   # Windowsでは二重バインドを防ぐ
+
+
+# ---------------------------------------------------------------- 起動
+def msgbox(title, text):
+    try:
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(0, text, title, 0x10)
+    except Exception:
+        try:
+            print(title + ": " + text)
+        except Exception:
+            pass
+
+
+def probe_running(port=None):
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:%d/api/ping" % (port or WEB_PORT), timeout=2) as r:
+            return json.loads(r.read().decode("utf-8")).get("app") == "shoko_loop"
+    except Exception:
+        return False
+
+
+def pin_window_topmost(title_prefix, tries=20):
+    """タイトルが title_prefix で始まるウィンドウを「常に手前」にする(Windowsのみ)。成功したらTrue"""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        EnumProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                        ctypes.c_int, ctypes.c_int, wintypes.UINT]
+        HWND_TOPMOST = wintypes.HWND(-1)
+        flags = 0x0001 | 0x0002 | 0x0010   # NOSIZE | NOMOVE | NOACTIVATE
+        for _ in range(tries):
+            hits = []
+            buf = ctypes.create_unicode_buffer(256)
+
+            def cb(hwnd, _lp):
+                if user32.IsWindowVisible(hwnd):
+                    user32.GetWindowTextW(hwnd, buf, 256)
+                    if buf.value.startswith(title_prefix):
+                        hits.append(hwnd)
+                return True
+            user32.EnumWindows(EnumProc(cb), 0)
+            if hits:
+                for h in hits:
+                    user32.SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, flags)
+                return True
+            time.sleep(0.3)
+    except Exception:
+        pass
+    return False
+
+
+def open_app_window(url, size="1500,660"):
+    """Edge/Chromeのアプリ表示(アドレスバー無しの専用ウィンドウ)で開く"""
+    pf = [os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+          os.environ.get("ProgramFiles", r"C:\Program Files"),
+          os.environ.get("LOCALAPPDATA", "")]
+    rels = [r"Microsoft\Edge\Application\msedge.exe", r"Google\Chrome\Application\chrome.exe"]
+    for rel in rels:
+        for base in pf:
+            if not base:
+                continue
+            exe = os.path.join(base, rel)
+            if os.path.exists(exe):
+                try:
+                    subprocess.Popen([exe, "--app=" + url, "--window-size=" + size])
+                    return True
+                except Exception:
+                    pass
+    try:
+        return webbrowser.open(url)
+    except Exception:
+        return False
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    url = "http://127.0.0.1:%d/" % WEB_PORT
+    no_window = "--no-window" in argv
+    def view_args(cfg):
+        return (url + "mini", "870,165") if cfg.get("last_view") == "mini" else (url, "1500,660")
+    if os.environ.get("MONST_RESTART_WAIT"):      # 更新後の再起動: 古いほうが終わるのを待つ
+        t0 = time.time()
+        while probe_running() and time.time() - t0 < 20:
+            time.sleep(0.4)
+    if probe_running():                      # すでに起動中なら画面だけ開く
+        if not no_window:
+            open_app_window(*view_args(load_config()))
+        return 0
+    try:
+        ctrl = Controller()
+    except FileNotFoundError as e:
+        msgbox("書庫周回ツール", str(e))
+        return 1
+    try:
+        srv = _Server(("0.0.0.0", WEB_PORT), make_handler(ctrl))
+    except OSError as e:
+        msgbox("書庫周回ツール", "ポート %d を開けませんでした。\n他のソフトが使用中の可能性があります。\n\n%s" % (WEB_PORT, e))
+        return 1
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=ctrl._update_loop, daemon=True).start()
+    if not no_window:
+        if ctrl.cfg.get("last_view") == "mini" and ctrl.show_native_mini():
+            pass
+        else:
+            open_app_window(*view_args(ctrl.cfg))
+    try:
+        while not ctrl.quit_ev.wait(0.5):
+            # ウィンドウを閉じたら終了(再読込・再接続なら取り消し)
+            if ctrl.bye_at and time.time() - ctrl.bye_at > 6 and not ctrl.mini_active:
+                break
+            if ctrl.bye_at and ctrl.last_local_poll > ctrl.bye_at:
+                ctrl.bye_at = 0
+    except KeyboardInterrupt:
+        pass
+    ctrl.shutdown()
+    srv.shutdown()
+    return 0
+
+
+INDEX_HTML = r"""<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#E6E6E6">
+<title>書庫周回</title>
+<style>
+:root{--bg:#E6E6E6;--card:#fff;--tx:#111;--sub:#6E6E6E;--line:#D9D9D9;--acc:#111;--accbg:#EDEDED;--ok:#111;--danger:#111;--c0:#111;--c1:#4A4A4A;--c2:#7A7A7A}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;background:var(--bg);color:var(--tx);font-family:"Yu Gothic UI","Hiragino Sans","Noto Sans JP",system-ui,sans-serif;font-size:15px}
+button{font:inherit;color:inherit;border:0;cursor:pointer}
+input{font:inherit;color:inherit}
+.wrap{max-width:640px;margin:0 auto;padding:18px 16px calc(120px + env(safe-area-inset-bottom))}
+.head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;margin-bottom:14px}
+.head h1{margin:0;font-size:24px;letter-spacing:.02em}
+.head p{margin:3px 0 0;color:var(--sub);font-size:13px}
+.chips{display:flex;gap:8px;flex-wrap:wrap}
+.chip{background:var(--accbg);color:var(--acc);border-radius:999px;padding:8px 14px;font-weight:700;font-size:13px;display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+.chip.gray{background:#E3E3E3;color:#333}
+.chip.on{background:var(--acc);color:#fff}
+.chip:active{transform:scale(.97)}
+.card{background:var(--card);border-radius:20px;padding:16px;margin-bottom:14px;box-shadow:0 1px 2px rgba(0,0,0,.04),0 6px 18px rgba(0,0,0,.05)}
+.ct{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px}
+.ct b{font-size:14px;color:var(--sub);font-weight:700;white-space:nowrap}
+.qr{display:flex;align-items:center;gap:8px;min-width:0}
+.qr .muted{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.muted{color:var(--sub);font-size:12px}
+.fr{display:flex;gap:8px;overflow-x:auto;padding-bottom:6px;margin-bottom:6px;scrollbar-width:none;cursor:grab;user-select:none;-webkit-user-select:none}
+.fr.dragging{cursor:grabbing}
+.fr .chip{flex:none}
+.shot.hide,.inst.noshot .shot{display:none}
+.keybox{display:flex;gap:8px;align-items:center;background:#F3F3F3;border-radius:12px;padding:10px 12px;margin-bottom:10px}
+.keybox b{flex:1;font-family:Consolas,ui-monospace,monospace;font-size:13px;word-break:break-all}
+.warn{background:#EDEDED;color:#444;border-radius:12px;padding:10px 12px;font-size:12px;line-height:1.6;margin-bottom:10px}
+.fr::-webkit-scrollbar{display:none}
+body.mini{display:grid;grid-template-columns:minmax(200px,1fr) minmax(260px,1.05fr) 150px;grid-template-rows:1fr auto;gap:8px;padding:8px;height:100vh;overflow:hidden;box-sizing:border-box}
+body.mini .wrap,body.mini .split{display:contents}
+body.mini .head p,body.mini .head h1,body.mini #attrChips,body.mini #diffChips,body.mini .stat,body.mini .lap,body.mini .run-btn,body.mini .shot,body.mini .inst .pt,body.mini .inst .dot,body.mini #qinfo,body.mini #b-qupd,body.mini #logcard,body.mini #portnote,body.mini #b-phone,body.mini #b-set,body.mini #b-upd,body.mini .conn:not(.show){display:none!important}
+body.mini .card{margin:0;padding:8px 10px;border-radius:16px}
+body.mini .card:not(.inst){grid-column:1;grid-row:1/3;display:flex;flex-direction:column;justify-content:center}
+body.mini .ct{margin-bottom:6px}
+body.mini .picked{margin-top:6px;min-height:0}
+body.mini .combo{margin-top:0}
+body.mini .combo input{padding:9px 12px}
+body.mini #insts{grid-column:2;grid-row:1/3;display:flex;flex-direction:column;gap:6px;min-height:0}
+body.mini .inst{flex:1;display:flex;align-items:center;gap:8px;padding:2px 8px;box-sizing:border-box;overflow:hidden;border-radius:14px;min-height:0}
+body.mini .inst .top{margin:0;flex:none;gap:6px}
+body.mini .num{width:24px;height:24px;font-size:13px}
+body.mini .inst .nm{font-size:13px;white-space:nowrap}
+body.mini .inst .inbody{flex:1;min-width:0}
+body.mini .seg{padding:2px}
+body.mini .seg button{padding:3px 0;font-size:12px}
+body.mini .inl{gap:0}
+body.mini .head{grid-column:3;grid-row:2;margin:0;display:block}
+body.mini .head .chips{display:block}
+body.mini #b-mini{width:100%;padding:6px 0;text-align:center;font-size:12px}
+body.mini .bar{position:static;grid-column:3;grid-row:1;background:none;box-shadow:none;padding:0;backdrop-filter:none;display:flex}
+body.mini .bar .in{max-width:none;width:100%;display:flex}
+body.mini .big{border-radius:16px;padding:0 8px;font-size:16px;line-height:1.3}
+body.mini .dd{position:static;display:none;max-height:58px;overflow-y:auto;box-shadow:none;background:#F5F5F5;border-radius:12px;padding:3px;margin-top:6px;flex-wrap:wrap;gap:3px}
+body.mini .dd.open{display:flex}
+body.mini .dd .dh{display:none}
+body.mini .dd .row{padding:4px 8px;gap:6px;border-radius:10px;background:#fff;flex:none}
+body.mini .dd .row .nm{flex:none;font-size:13px}
+body.mini .dd .row .badge{font-size:10px;padding:2px 6px}
+body.mini .dd .row .ai{width:18px!important;height:18px!important}
+body.mini:has(.dd.open) .picked,body.mini:has(.dd.open) .ct{display:none}
+body.mini .dd{max-height:72px!important}
+.ai{display:inline-flex;align-items:center;justify-content:center;border-radius:50%;flex:none}
+.combo{position:relative;margin-top:6px}
+.combo input{width:100%;border:1.5px solid var(--line);background:#F5F5F5;border-radius:14px;padding:12px 14px;outline:none}
+.combo input:focus{border-color:var(--acc);background:#fff}
+.dd{display:none;position:absolute;left:0;right:0;top:calc(100% + 6px);max-height:min(48vh,360px);overflow:auto;background:#fff;border-radius:16px;box-shadow:0 12px 34px rgba(0,0,0,.22);z-index:30;padding:6px}
+.dd.open{display:block}
+.dd .dh{padding:6px 10px;color:var(--sub);font-size:12px}
+.dd .row{display:flex;align-items:center;gap:10px;padding:10px;border-radius:12px;cursor:pointer}
+.dd .row:hover,.dd .row.hi{background:var(--accbg)}
+.dd .row .nm{flex:1;font-weight:700}
+.badge{background:#EDEDED;color:#444;border-radius:999px;padding:3px 9px;font-size:11px;font-weight:700;white-space:nowrap}
+.picked{margin-top:10px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-height:34px}
+.picked .pill{display:inline-flex;align-items:center;gap:8px;background:var(--accbg);border-radius:999px;padding:6px 8px 6px 10px;font-weight:700}
+.picked .x{background:#fff;border-radius:50%;width:22px;height:22px;line-height:22px;text-align:center;color:var(--sub);font-size:12px;padding:0}
+.inst{--c:var(--c0);border:2px solid transparent;position:relative}
+.inst.run{border-color:var(--c)}
+.inst .top{display:flex;align-items:center;gap:10px;margin-bottom:10px}
+.num{width:34px;height:34px;border-radius:50%;background:var(--c);color:#fff;display:flex;align-items:center;justify-content:center;font-weight:800}
+.inst .nm{font-weight:800;font-size:17px;line-height:1.1}
+.inst .pt{font-size:12px;color:var(--sub)}
+.dot{margin-left:auto;width:10px;height:10px;border-radius:50%;background:#BDBDBD}
+.inst.run .dot{background:var(--ok);box-shadow:0 0 0 4px rgba(0,0,0,.14)}
+.inbody{display:flex;gap:12px}
+.inl{flex:1;min-width:0;display:flex;flex-direction:column;gap:9px}
+.seg{display:flex;background:#E3E3E3;border-radius:12px;padding:3px}
+.seg button{flex:1;background:transparent;border-radius:10px;padding:7px 0;font-weight:700;font-size:13px;color:#555}
+.seg button.on{background:var(--c);color:#fff}
+.seg.lock button{opacity:.55;pointer-events:none}
+.stat{font-size:13px;color:#333;min-height:36px;line-height:1.35;word-break:break-all}
+.lap{font-size:12px;color:var(--sub)}
+.run-btn{background:var(--c);color:#fff;border-radius:12px;padding:10px;font-weight:800}
+.inst.run .run-btn{background:#fff;color:var(--danger);box-shadow:inset 0 0 0 2px var(--danger)}
+.shot{width:106px;flex:none;aspect-ratio:9/16;border-radius:14px;background:#10131A;overflow:hidden;position:relative;cursor:zoom-in}
+.shot img{width:100%;height:100%;object-fit:cover;display:block}
+.shot .off{position:absolute;inset:0;display:none;align-items:center;justify-content:center;color:#8C8C8C;font-size:11px;text-align:center;padding:6px}
+.shot.bad .off{display:flex}
+.shot.bad img{opacity:.15}
+#logbox{font:12px/1.5 Consolas,ui-monospace,monospace;background:#F5F5F5;border-radius:12px;padding:10px;max-height:240px;overflow:auto;white-space:pre-wrap;word-break:break-all;color:#333}
+.bar{position:fixed;left:0;right:0;bottom:0;background:rgba(255,255,255,.92);backdrop-filter:blur(10px);padding:12px 16px calc(12px + env(safe-area-inset-bottom));box-shadow:0 -4px 20px rgba(0,0,0,.08);z-index:20}
+.bar .in{max-width:640px;margin:0 auto}
+.big{width:100%;background:var(--acc);color:#fff;border-radius:18px;padding:16px;font-size:17px;font-weight:800}
+.big.stop{background:#fff;color:#111;box-shadow:inset 0 0 0 2px #111}
+.bar small{display:block;text-align:center;color:var(--sub);margin-top:6px;font-size:11px}
+.modal{position:fixed;inset:0;background:rgba(0,0,0,.5);display:none;align-items:flex-end;justify-content:center;z-index:50}
+.modal.open{display:flex}
+.sheet{background:#fff;border-radius:24px 24px 0 0;width:100%;max-width:640px;max-height:92vh;overflow:auto;padding:20px 18px calc(22px + env(safe-area-inset-bottom))}
+@media(min-width:700px){.modal{align-items:center}.sheet{border-radius:24px}}
+.sheet h2{margin:0 0 14px;font-size:19px}
+.f{display:block;margin-bottom:12px}
+.f span{display:block;font-size:12px;color:var(--sub);margin-bottom:4px;font-weight:700}
+.f input[type=text],.f input[type=password]{width:100%;border:1.5px solid var(--line);background:#F5F5F5;border-radius:12px;padding:11px 12px;outline:none}
+.f input:focus{border-color:var(--acc);background:#fff}
+.chk{display:flex;align-items:center;gap:8px;margin:6px 0 14px}
+.row2{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
+.url{display:flex;align-items:center;gap:8px;background:#F3F3F3;border-radius:12px;padding:10px 12px;margin-bottom:8px;word-break:break-all}
+.url b{flex:1;font-size:13px}
+.zoom{max-width:360px;margin:0 auto;border-radius:16px;overflow:hidden;background:#000}
+.zoom img{width:100%;display:block;touch-action:none;user-select:none;-webkit-user-select:none}
+.zoom{position:relative;touch-action:none}
+#zdot{position:absolute;width:26px;height:26px;margin:-13px 0 0 -13px;border-radius:50%;border:3px solid #fff;background:rgba(255,80,80,.55);box-shadow:0 0 0 1px #0006;pointer-events:none;display:none}
+.zhint{font-size:11px;color:#777;margin:8px 2px 0;text-align:center}
+#toast{position:fixed;left:50%;bottom:110px;transform:translateX(-50%);background:#111;color:#fff;border-radius:999px;padding:10px 18px;font-size:13px;z-index:60;opacity:0;pointer-events:none;transition:opacity .2s;max-width:90vw;text-align:center}
+#toast.show{opacity:1}
+.conn{display:none;background:#E3E3E3;color:#111;border-radius:12px;padding:8px 12px;margin-bottom:12px;font-size:13px;font-weight:700}
+.conn.show{display:block}
+.lg{font-weight:800}
+.lg0{color:var(--c0)}.lg1{color:var(--c1)}.lg2{color:var(--c2)}
+@media(min-width:900px){
+  .wrap{max-width:1560px;padding:14px 18px 4px}
+  .head{margin-bottom:10px}
+  .card{margin-bottom:10px;padding:14px}
+  .split{display:grid;grid-template-columns:7fr 3fr;gap:12px;align-items:stretch}
+  #insts .inst{padding:8px 12px;margin-bottom:8px}
+  .inst{display:grid;grid-template-columns:160px 240px minmax(0,1fr) 84px auto;align-items:center;column-gap:12px}
+  .inst .top{margin:0}
+  .inst .inbody{display:contents}
+  .inst .inl{display:contents}
+  .inst .stat{min-height:0;grid-column:3;grid-row:1;line-height:1.3;word-break:normal;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+  #insts .inst{min-height:62px}
+  .inst .lap{display:none}
+  .inst .seg{grid-column:2;grid-row:1}
+  .inst .top{grid-column:1;grid-row:1}
+  .inst .run-btn{grid-column:4;grid-row:1;padding:8px}
+  .inst .shot{grid-column:5;grid-row:1;width:60px}
+  #logcard{position:relative;margin-bottom:8px}
+  #logbox{display:block!important;position:absolute;left:12px;right:12px;top:48px;bottom:12px;max-height:none;font-size:11.5px;line-height:1.55}
+  #b-log{display:none}
+  .bar{position:static;box-shadow:none;background:none;backdrop-filter:none;padding:0 18px 14px}
+  .bar .in{max-width:1524px}
+  .big{padding:12px;font-size:16px}
+  .bar small{display:none}
+  #toast{bottom:20px}
+}
+.card.inst{}
+body.remote .split{display:block}
+body.remote #insts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-bottom:10px}
+body.remote #insts .inst{display:block;padding:8px;margin:0;min-height:0}
+body.remote .inst .top{margin:0 0 6px;gap:6px}
+body.remote .inst .num{width:24px;height:24px;font-size:13px}
+body.remote .inst .nm{font-size:13px;white-space:nowrap}
+body.remote .inst .pt{display:none}
+body.remote .inst .dot{width:8px;height:8px}
+body.remote .inst .inbody{display:flex;flex-direction:column-reverse;gap:6px}
+body.remote .inst .inl{display:flex;gap:6px}
+body.remote .inst .shot{width:100%;grid-column:auto;aspect-ratio:9/16;border-radius:10px}
+body.remote .inst .seg{padding:2px}
+body.remote .inst .seg button{padding:5px 0;font-size:10px;letter-spacing:-.02em}
+body.remote .inst .stat{display:block;font-size:11px;min-height:30px;-webkit-line-clamp:unset}
+body.remote .inst .lap{display:none}
+body.remote .inst .run-btn{padding:7px;font-size:12px}
+body.remote .wrap{max-width:900px}
+@media(min-width:900px){body.remote .bar .in{max-width:870px}}
+.chip.itemon{background:#111;color:#fff}
+body.mini #b-item,body.mini #b-kz{display:inline-block;padding:3px 6px;font-size:10px;white-space:nowrap}
+.hist{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:6px}
+.hist .hl{font-size:11px;color:var(--sub);font-weight:700;margin-right:2px}
+.hist .hc{display:inline-flex;align-items:center;gap:5px;background:#EDEDED;border-radius:999px;padding:4px 10px 4px 6px;font-size:12px;font-weight:700;color:#333}
+.hist .hc:hover{background:var(--accbg)}
+body.mini .hist{display:none}
+.rot{display:inline-flex;align-items:center;gap:4px;background:#EDEDED;border-radius:999px;padding:3px 8px;font-size:12px;font-weight:700;color:#333}
+.rot button{width:24px;height:24px;border-radius:50%;background:#fff;font-size:16px;line-height:1;padding:0;box-shadow:0 1px 3px rgba(0,0,0,.15)}
+.rot input{width:38px;border:0;background:transparent;text-align:center;font-weight:800;font-size:14px;outline:none;-moz-appearance:textfield}
+.rot input::-webkit-outer-spin-button,.rot input::-webkit-inner-spin-button{-webkit-appearance:none;margin:0}
+.rot .ru{color:var(--sub);min-width:46px}
+.rot.off{background:#F5F5F5}
+body.mini .ct b{display:none}
+body.mini .ct{justify-content:flex-start;gap:6px;flex-wrap:nowrap}
+body.mini .rot{padding:2px 4px;gap:2px;font-size:11px}
+body.mini .rot button{width:20px;height:20px;font-size:14px}
+body.mini .rot input{width:26px;font-size:13px}
+body.mini .rot .ru{min-width:0;white-space:nowrap;font-size:10px}
+body.mini .rot{flex:none;white-space:nowrap}
+body.mini .ct{gap:4px}
+body.mini .rot .rl{display:none}
+
+.tabs{display:flex;gap:4px;background:#D9D9D9;border-radius:999px;padding:4px;margin:0 0 14px}
+.tab{flex:1;background:transparent;border-radius:999px;padding:9px 0;font-weight:800;font-size:14px;color:#555}
+.tab.on{background:#111;color:#fff}
+body.tab-other .tabmain{display:none!important}
+body.tab-other #tabother{display:block!important}
+body.mini .tabs{display:none}
+.qoi{display:flex;align-items:center;gap:10px;background:#F3F3F3;border-radius:999px;padding:6px 8px 6px 6px;margin-bottom:8px}
+.qoi .num{width:30px;height:30px;font-size:14px;flex:none}
+.qoi .qs{flex:1;min-width:0;font-size:13px;color:#333;line-height:1.3;overflow-wrap:anywhere}
+.qoi .rb{flex:none;border-radius:999px;padding:8px 18px;font-weight:800;font-size:13px;background:#111;color:#fff}
+.qoi.run .rb{background:#fff;color:#111;box-shadow:inset 0 0 0 2px #111}
+.qoi .rb:disabled,#b-qo:disabled{opacity:.4;cursor:default}
+.nsec{border-top:1px solid var(--line);margin-top:6px;padding-top:12px}
+.miscrow{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+#miscSum{flex:1;font-size:12px}
+body.mini #misc{display:none}
+body.mini .ct .miscrow{flex-wrap:nowrap}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="head">
+    <div><h1>書庫周回</h1><p>追憶の書庫 マルチ周回</p></div>
+    <div class="chips"><button class="chip gray" id="b-upd" title="新しい版を確認">v</button><button class="chip gray" id="b-mini">ミニ表示</button><button class="chip" id="b-phone">スマホ</button><button class="chip gray" id="b-set">設定</button></div>
+  </div>
+  <div class="tabs" id="tabs"><button class="tab on" data-tab="main">周回</button><button class="tab" data-tab="other">その他</button></div>
+  <div class="conn" id="conn">ツールに接続できません(PCが起動しているか確認してください)</div>
+
+  <div class="card tabmain">
+    <div class="ct"><b>クエスト選択</b><span class="qr"><span class="muted" id="qinfo"></span><button class="chip gray" id="b-qupd">一覧を更新</button></span></div>
+    <div class="fr" id="attrChips"></div>
+    <div class="fr" id="diffChips"></div>
+    <div class="combo">
+      <input id="qinput" type="text" placeholder="モンスター名を入力して絞り込み" autocomplete="off" autocapitalize="off" spellcheck="false">
+      <div class="dd" id="dd"></div>
+    </div>
+    <div class="picked" id="picked"></div>
+    <div class="hist" id="hist"></div>
+  </div>
+
+  <div class="card tabmain" id="misc">
+    <div class="ct" style="margin-bottom:0"><b>その他設定</b><span class="muted" id="miscSum"></span><button class="chip gray" id="b-misc">開く</button></div>
+    <div id="miscBody" style="display:none;margin-top:10px"><div id="miscRow" class="miscrow"><button class="chip gray" id="b-item" title="デッキ選択で左の宝箱(お助けアイテム)を使うか">宝箱アイテム OFF</button><button class="chip gray" id="b-au" title="起動したときに、新しい版があれば自動で更新します">自動更新 ON</button><button class="chip gray" id="b-kz" title="リザルトのOK前に下へスクロールし、入れ替えツールが絆メーターを確認し終えるまで待つ">絆メーター確認 OFF</button>
+      <span class="rot" title="ホストを交代する周回数(0=交代しない)"><span class="rl">ホスト交代</span><button id="b-rm">−</button><input id="rotn" type="number" min="0" max="99" inputmode="numeric"><button id="b-rp">+</button><span class="ru" id="rotu">周ごと</span></span></div></div>
+  </div>
+
+  <div class="card" id="tabother" style="display:none">
+    <div class="ct"><b>周回機能</b><span class="muted">ONにできるのは1つだけ</span></div>
+    <div class="miscrow" id="qoModes"></div>
+    <p class="muted" id="qoDesc" style="margin:10px 0 12px;line-height:1.6"></p>
+    <div id="qoRows"></div>
+    <button class="big" id="b-qo" style="margin-top:10px">全台開始</button>
+  </div>
+
+  <div class="split tabmain">
+    <div id="insts"></div>
+    <div class="card" id="logcard">
+      <div class="ct"><b>ログ</b><button class="chip gray" id="b-log">開く</button></div>
+      <div id="logbox" style="display:none"></div>
+    </div>
+  </div>
+</div>
+
+<div class="bar tabmain"><div class="in">
+  <button class="big" id="b-all">全台開始</button>
+  <small id="portnote"></small>
+</div></div>
+
+<div class="modal" id="m-set"><div class="sheet">
+  <h2>設定</h2>
+  <label class="f"><span>ADBパス</span><input type="text" id="s-adb"></label>
+  <label class="f"><span>1台目</span><input type="text" id="s-s0"></label>
+  <label class="f"><span>2台目</span><input type="text" id="s-s1"></label>
+  <label class="f"><span>3台目</span><input type="text" id="s-s2"></label>
+  <div id="keywrap"><span class="muted" style="font-weight:700">スマホ用アクセスキー(固定。自分で決めた文字列に変更もできます)</span>
+    <div class="keybox"><input type="text" id="s-key" spellcheck="false" autocomplete="off" style="flex:1;min-width:0;border:0;background:transparent;outline:none;font:13px Consolas,ui-monospace,monospace"><button class="chip" id="b-copykey">コピー</button><button class="chip gray" id="b-newkey">再発行</button></div></div>
+  <div class="nsec"><span class="muted" style="font-weight:700">停止の通知(Discord)</span>
+    <label class="f" style="margin-top:6px"><span>Webhook URL <b id="s-dset" style="color:var(--ok)"></b></span><input type="password" id="s-durl" autocomplete="off" placeholder="変更する場合のみ貼り付け"></label>
+    <label class="f"><span>同じ画面で止まったら停止して通知(分。0で無効)</span><input type="text" id="s-stuck" inputmode="numeric"></label>
+    <div class="row2"><button class="chip" id="b-dtest">テスト送信</button><button class="chip gray" id="b-dclr">URLを削除</button></div></div>
+  <div class="nsec"><span class="muted" style="font-weight:700">Discordから操作(Bot) <b id="s-bset" style="color:var(--ok)"></b></span>
+    <p class="muted" style="margin:6px 0">接続すると専用チャンネルに操作パネルが出ます。▶⏹📊🎯📦をタップして操作できます(文字コマンドも可)。</p>
+    <label class="f"><span>Botトークン</span><input type="password" id="s-btok" autocomplete="off" placeholder="変更する場合のみ貼り付け"></label>
+    <label class="f"><span>チャンネルID <b id="s-bch" style="color:var(--ok)"></b></span><input type="text" id="s-bchan" inputmode="numeric" placeholder="操作用チャンネルのID"></label>
+    <label class="f"><span>あなたのユーザーID <b id="s-bow" style="color:var(--ok)"></b></span><input type="text" id="s-bown" inputmode="numeric" placeholder="このIDの発言だけ受け付けます"></label>
+    <div class="row2"><button class="chip" id="b-bsave">保存して接続</button><button class="chip" id="b-btest">テスト送信</button><button class="chip gray" id="b-bclr">解除</button></div></div>
+  <label class="chk"><input type="checkbox" id="s-lan"> 同じLAN内の端末からも操作を許可(Tailscale以外)</label>
+  <div class="row2">
+    <button class="chip" id="b-kb">ホストのADBKeyboardを設定</button>
+    <button class="chip gray" id="b-kbn">通常のキーボードに戻す(合言葉入力など)</button>
+    <button class="chip gray" id="b-dbg">debugフォルダを開く</button>
+  </div>
+  <div class="row2">
+    <button class="chip" id="b-save" style="background:var(--acc);color:#fff">保存</button>
+    <button class="chip gray" data-close>閉じる</button>
+    <button class="chip" id="b-quit" style="background:#E3E3E3;color:#111;margin-left:auto">ツールを終了</button>
+  </div>
+  <p class="muted" id="ver"></p>
+</div></div>
+
+<div class="modal" id="m-phone"><div class="sheet">
+  <h2>スマホから操作</h2>
+  <p class="muted">PCとスマホの両方でTailscaleをオンにして、スマホのブラウザで次のどれかを開きます。</p>
+  <div class="warn">リンクの「?k=…」はアクセスキーです。このリンクを知っている人は操作できるので、他の人に送らないでください。漏れたら設定の「再発行」で無効にできます。</div>
+  <div id="urls"></div>
+  <div class="row2"><button class="chip gray" data-close>閉じる</button></div>
+</div></div>
+
+<div class="modal" id="m-zoom"><div class="sheet">
+  <h2 id="zt"></h2>
+  <div class="zoom" id="zbox"><img id="zimg" alt="" draggable="false"><i id="zdot"></i></div>
+  <div class="zhint" id="zhint">画面をタップ／なぞって操作できます。操作中は、この台の自動操作を休みます</div>
+  <div class="row2"><button class="chip gray" id="z-back">◀ 戻る</button><button class="chip gray" data-close>閉じる</button></div>
+</div></div>
+
+<div class="modal" id="m-login"><div class="sheet">
+  <h2>アクセスキーを入力</h2>
+  <label class="f"><span>キー(PC側の「スマホ」ボタンのリンクに含まれます)</span><input type="password" id="l-pin" autocomplete="off"></label>
+  <div class="row2"><button class="chip" id="b-login" style="background:var(--acc);color:#fff">開く</button></div>
+</div></div>
+<div id="toast"></div>
+
+<script>
+const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
+const ATTRS=['火','水','木','光','闇'];
+const AST={'火':['#FFE7E3','#E5484D'],'水':['#DDEEFF','#2F80ED'],'木':['#DCF5E4','#12A150'],'光':['#FFF2C7','#D99A00'],'闇':['#EBE1FF','#7C3AED']};
+const AIC={
+ '火':'<path d="M12 2.5c.8 3 4.2 5 4.2 9.2a4.2 4.2 0 0 1-8.4 0c0-2 .9-3.2 2-4.2.1 1.8.9 2.6 1.8 2.8C11.2 8.4 11 5.6 12 2.5z"/>',
+ '水':'<path d="M12 2.8s5.8 6.2 5.8 10.6a5.8 5.8 0 0 1-11.6 0C6.2 9 12 2.8 12 2.8z"/>',
+ '木':'<path d="M5 19.2C4.6 10.6 9.6 5.2 19.2 4.8c.4 9.6-5 14.8-14.2 14.4z"/><path d="M5.2 19 13 11" stroke="#fff" stroke-width="1.5" fill="none" stroke-linecap="round"/>',
+ '光':'<circle cx="12" cy="12" r="4"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M18.7 5.3l-2.1 2.1M7.4 16.6l-2.1 2.1" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round"/>',
+ '闇':'<path d="M19.5 14.6A8 8 0 0 1 9.4 4.5a8 8 0 1 0 10.1 10.1z"/>'
+};
+function attrIcon(a,size){size=size||22;const st=AST[a];if(!st)return'';
+  return '<span class="ai" style="width:'+size+'px;height:'+size+'px;background:'+st[0]+';color:'+st[1]+'"><svg viewBox="0 0 24 24" width="'+Math.round(size*.68)+'" height="'+Math.round(size*.68)+'" fill="currentColor">'+AIC[a]+'</svg></span>';}
+const norm=s=>(s||'').normalize('NFKC').toLowerCase().replace(/[\u30a1-\u30f6]/g,c=>String.fromCharCode(c.charCodeAt(0)-0x60)).replace(/[\s\u30fc\u30fb\-]/g,'');
+
+let S=null,QUESTS=[],QREV=0,fAttr='',fDiff='',hi=-1,curList=[];
+const COLORS=['var(--c0)','var(--c1)','var(--c2)'];
+
+async function api(path,body){
+  const opt=body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)};
+  const r=await fetch(path,opt);
+  if(r.status===401){openM('m-login');throw new Error('auth');}
+  return r.json();
+}
+function toast(t){const e=$('#toast');e.textContent=t;e.classList.add('show');clearTimeout(toast.t);toast.t=setTimeout(()=>e.classList.remove('show'),2400);}
+function openM(id){$('#'+id).classList.add('open');}
+function closeM(id){$('#'+id).classList.remove('open');}
+$$('[data-close]').forEach(b=>b.onclick=()=>b.closest('.modal').classList.remove('open'));
+$$('.modal').forEach(m=>m.addEventListener('click',e=>{if(e.target===m&&m.id!=='m-login')m.classList.remove('open');}));
+
+/* ---------- 横スクロール(ホイール/ドラッグ) ---------- */
+function dragScroll(el){
+  let down=false,sx=0,sl=0,moved=false;
+  el.addEventListener('wheel',e=>{if(el.scrollWidth>el.clientWidth){el.scrollLeft+=(Math.abs(e.deltaX)>Math.abs(e.deltaY)?e.deltaX:e.deltaY);e.preventDefault();}},{passive:false});
+  el.addEventListener('pointerdown',e=>{if(e.pointerType!=='mouse'||e.button!==0)return;down=true;moved=false;sx=e.clientX;sl=el.scrollLeft;});
+  window.addEventListener('pointermove',e=>{if(!down)return;const dx=e.clientX-sx;if(Math.abs(dx)>5){moved=true;el.classList.add('dragging');}if(moved)el.scrollLeft=sl-dx;});
+  window.addEventListener('pointerup',()=>{if(!down)return;down=false;el.classList.remove('dragging');if(moved){el.dataset.drag='1';setTimeout(()=>{delete el.dataset.drag;},50);}});
+  el.addEventListener('click',e=>{if(el.dataset.drag){e.stopPropagation();e.preventDefault();}},true);
+}
+
+/* ---------- クエスト選択 ---------- */
+function buildChips(){
+  const a=$('#attrChips');a.innerHTML='';
+  const mk=(label,val,icon)=>{const b=document.createElement('button');b.className='chip gray'+(fAttr===val?' on':'');
+    b.innerHTML=(icon||'')+'<span></span>';b.lastChild.textContent=label;
+    b.onclick=()=>{fAttr=val;buildChips();renderDD(true);};return b;};
+  a.appendChild(mk('すべて','',''));
+  ATTRS.forEach(x=>a.appendChild(mk(x+'属性',x,attrIcon(x,20))));
+  const d=$('#diffChips');d.innerHTML='';
+  const order=(S&&S.diff_order)||[];
+  const ds=[...new Set(QUESTS.map(q=>q.diff).filter(Boolean))].sort((x,y)=>{const i=order.indexOf(x),j=order.indexOf(y);return (i<0?99:i)-(j<0?99:j);});
+  const mk2=(label,val)=>{const b=document.createElement('button');b.className='chip gray'+(fDiff===val?' on':'');b.textContent=label;
+    b.onclick=()=>{fDiff=val;buildChips();renderDD(true);};return b;};
+  d.appendChild(mk2('全難易度',''));ds.forEach(x=>d.appendChild(mk2(x,x)));
+}
+function filtered(){
+  const k=norm($('#qinput').value);
+  return QUESTS.filter(q=>(!fAttr||q.attr===fAttr)&&(!fDiff||q.diff===fDiff)&&(!k||q._n.includes(k)));
+}
+function renderDD(forceOpen){
+  const dd=$('#dd');
+  if(!forceOpen&&!dd.classList.contains('open'))return;
+  const txt=$('#qinput').value.trim();
+  const list=filtered();curList=[];dd.innerHTML='';
+  const h=document.createElement('div');h.className='dh';
+  const fl=[fAttr?fAttr+'属性':'',fDiff].filter(Boolean).join('・');
+  h.textContent=(QUESTS.length?'候補 '+list.length+'件'+(fl?'  (絞り込み: '+fl+')':''):'クエスト一覧が未取得です。「一覧を更新」を押してください');dd.appendChild(h);
+  if(QUESTS.length&&!list.length&&(fAttr||fDiff)){const c=document.createElement('div');c.className='row';
+    c.innerHTML='<span class="ai" style="width:22px;height:22px;background:#EDEDED;color:#555">↺</span><span class="nm">属性・難易度の絞り込みを解除して探す</span>';
+    c.onmousedown=e=>{e.preventDefault();fAttr='';fDiff='';buildChips();renderDD(true);};dd.appendChild(c);}
+  const add=(q,free)=>{curList.push(q);const r=document.createElement('div');r.className='row';
+    if(free){r.innerHTML='<span class="ai" style="width:22px;height:22px;background:#EDEDED;color:#555">✎</span><span class="nm"></span>';r.querySelector('.nm').textContent='「'+q.monster+'」でそのまま検索';}
+    else{r.innerHTML=attrIcon(q.attr,22)+'<span class="nm"></span><span class="badge"></span>';r.querySelector('.nm').textContent=q.monster;r.querySelector('.badge').textContent=q.diff||'-';}
+    r.onmousedown=e=>{e.preventDefault();pick(q);};
+    r.ontouchstart=null;dd.appendChild(r);};
+  if(!txt&&S&&S.history&&S.history.length){
+    const hh=document.createElement('div');hh.className='dh';hh.textContent='最近の選択';dd.appendChild(hh);
+    S.history.forEach(q=>add(q,false));
+    const h2=document.createElement('div');h2.className='dh';h2.textContent='すべての候補';dd.appendChild(h2);}
+  if(txt&&!QUESTS.some(q=>q.monster===txt))add({monster:txt,attr:'',diff:'',free:true},true);
+  list.slice(0,400).forEach(q=>add(q,false));
+  if(list.length>400){const m=document.createElement('div');m.className='dh';m.textContent='…ほか '+(list.length-400)+'件(絞り込んでください)';dd.appendChild(m);}
+  hi=-1;dd.classList.add('open');
+}
+function closeDD(){$('#dd').classList.remove('open');}
+async function pick(q){
+  closeDD();$('#qinput').value='';$('#qinput').blur();
+  const r=await api('/api/monster',{monster:q.monster,attr:q.attr||'',diff:q.diff||''});
+  if(S){S.monster=q.monster;S.pick={attr:q.attr||'',diff:q.diff||''};S.history=[{monster:q.monster,attr:q.attr||'',diff:q.diff||''}].concat((S.history||[]).filter(x=>x.monster!==q.monster)).slice(0,5);}
+  renderPicked();toast('選択: '+q.monster);
+}
+function renderHist(){
+  const hb=$('#hist');hb.innerHTML='';const hs=(S&&S.history)||[];
+  if(!hs.length)return;
+  const l=document.createElement('span');l.className='hl';l.textContent='履歴';hb.appendChild(l);
+  hs.forEach(q=>{const b=document.createElement('button');b.className='hc';
+    b.innerHTML=attrIcon(q.attr,16)+'<span class="n"></span>';b.querySelector('.n').textContent=q.monster+(q.diff?'('+q.diff+')':'');
+    b.onclick=()=>pick(q);hb.appendChild(b);});
+}
+function renderPicked(){
+  renderHist();
+  const p=$('#picked');p.innerHTML='';
+  if(!S||!S.monster){p.innerHTML='<span class="muted">未選択(ショートカット設定済みならそのままでOK)</span>';return;}
+  const pl=document.createElement('span');pl.className='pill';
+  const at=(S.pick&&S.pick.attr)||'';
+  pl.innerHTML=attrIcon(at,22)+'<span class="n"></span>'+((S.pick&&S.pick.diff)?'<span class="badge"></span>':'')+'<button class="x">✕</button>';
+  pl.querySelector('.n').textContent=S.monster;
+  if(S.pick&&S.pick.diff)pl.querySelector('.badge').textContent=S.pick.diff;
+  pl.querySelector('.x').onclick=async()=>{await api('/api/monster',{monster:'',attr:'',diff:''});S.monster='';S.pick={};renderPicked();};
+  p.appendChild(pl);
+}
+const qi=$('#qinput');
+qi.addEventListener('focus',()=>renderDD(true));
+qi.addEventListener('input',()=>renderDD(true));
+qi.addEventListener('keydown',e=>{
+  const rows=$$('#dd .row');
+  if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();if(!rows.length)return;
+    hi=(hi+(e.key==='ArrowDown'?1:-1)+rows.length)%rows.length;rows.forEach((r,i)=>r.classList.toggle('hi',i===hi));rows[hi].scrollIntoView({block:'nearest'});}
+  else if(e.key==='Enter'){e.preventDefault();const q=hi>=0?curList[hi]:(curList.find(x=>!x.free)||curList[0]);if(q)pick(q);}
+  else if(e.key==='Escape'){closeDD();qi.blur();}
+});
+document.addEventListener('mousedown',e=>{if(!e.target.closest('.combo'))closeDD();});
+document.addEventListener('touchstart',e=>{if(!e.target.closest('.combo'))closeDD();},{passive:true});
+async function loadQuests(){
+  const r=await api('/api/quests');
+  QUESTS=(r.quests||[]).map(q=>Object.assign({_n:norm(q.monster)},q));
+  buildChips();renderDD(false);
+}
+$('#b-qupd').onclick=async()=>{const r=await api('/api/quests/update',{});toast(r.msg||'更新を開始しました');};
+
+/* ---------- インスタンス ---------- */
+function buildInsts(){
+  const box=$('#insts');box.innerHTML='';
+  for(let i=0;i<3;i++){
+    const d=document.createElement('div');d.className='card inst';d.style.setProperty('--c',COLORS[i]);d.dataset.i=i;
+    d.innerHTML='<div class="top"><span class="num">'+(i+1)+'</span><div><div class="nm">'+(i+1)+'台目</div><div class="pt"></div></div><span class="dot"></span></div>'+
+     '<div class="inbody"><div class="inl"><div class="seg"><button data-r="ホスト">ホスト</button><button data-r="ゲスト">ゲスト</button><button data-r="停止">停止</button></div>'+
+     '<div class="stat">待機中</div><div class="lap"></div><button class="run-btn">開始</button></div>'+
+     '<div class="shot bad"><img alt=""><div class="off">画面なし</div></div></div>';
+    d.querySelectorAll('.seg button').forEach(b=>b.onclick=async()=>{const r=await api('/api/role',{idx:i,role:b.dataset.r});if(!r.ok)toast(r.msg);tick();});
+    d.querySelector('.run-btn').onclick=async()=>{const run=S&&S.instances[i].running;const r=await api(run?'/api/stop':'/api/start',{idx:i});if(r.msg)toast(r.msg);tick();};
+    d.querySelector('.shot').onclick=()=>openZoom(i);
+    box.appendChild(d);
+  }
+}
+const CIRC=['①','②','③'];
+const esc=t=>t.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+function renderLog(s,force){
+  const lb=$('#logbox');
+  if(!force&&lb.style.display==='none'&&!matchMedia('(min-width:900px)').matches)return;
+  if(!force&&lb.dataset.sig===s.logs.length+'|'+(s.logs[s.logs.length-1]||''))return;
+  lb.dataset.sig=s.logs.length+'|'+(s.logs[s.logs.length-1]||'');
+  const atEnd=lb.scrollTop+lb.clientHeight>=lb.scrollHeight-20;
+  lb.innerHTML=s.logs.map(l=>esc(l).replace(/emu(\d+)/,(m,n)=>{const i=s.instances.findIndex(x=>x.serial==='emulator-'+n);return i<0?m:'<span class="lg lg'+i+'">'+CIRC[i]+'</span>';})).join('\n');
+  if(atEnd||force)lb.scrollTop=lb.scrollHeight;
+}
+function renderState(s){
+  S=s;$('#conn').classList.remove('show');document.body.classList.toggle('remote',!s.local);applyMini();
+  if(IS_MINI_PAGE&&s.local&&!miniSized){miniSized=true;winResize(MINI_W,MINI_H);}
+  s.instances.forEach((it,i)=>{
+    const d=$('.inst[data-i="'+i+'"]');if(!d)return;
+    d.classList.toggle('run',it.running);
+    d.querySelector('.pt').textContent=it.serial.replace('emulator-','ポート ');
+    d.querySelectorAll('.seg button').forEach(b=>b.classList.toggle('on',b.dataset.r===it.role));
+    d.querySelector('.seg').classList.toggle('lock',it.running);
+    d.querySelector('.stat').textContent=it.running?it.status:'待機中';
+    d.querySelector('.lap').textContent=it.lap?it.lap+'周完了':'';
+    d.querySelector('.run-btn').textContent=it.running?'停止':'開始';
+  });
+  $$('.inst').forEach(d=>d.classList.toggle('noshot',!!s.local));
+  $('#b-phone').style.display=s.local?'':'none';$('#b-mini').style.display=s.local?'':'none';
+  $('#keywrap').style.display=s.local?'':'none';
+  const any=s.instances.some(x=>x.running);
+  const b=$('#b-all');b.textContent=any?'全台停止':'全台開始';b.classList.toggle('stop',any);
+  $('#portnote').textContent=s.local?('スマホ操作: ポート '+s.port+'(キー付きリンクのみ)'):('接続中 ポート '+s.port);
+  {const m=(s.quest_updated||'').match(/\d+-(\d+)-(\d+)/);$('#qinfo').textContent=s.quest_total?(s.quest_total+'件'+(m?' ・'+(+m[1])+'/'+(+m[2])+'更新':'')):'';}
+  if(s.quests_rev!==QREV){QREV=s.quests_rev;loadQuests();}
+  if(!s.updating&&s.update_msg&&s.update_msg!==renderState.lastMsg){if(renderState.lastMsg!==undefined)toast(s.update_msg);renderState.lastMsg=s.update_msg;}
+  if(renderState.lastMsg===undefined)renderState.lastMsg=s.update_msg||'';
+  if(document.activeElement!==$('#rotn')&&typeof s.rotate_n==='number'&&$('#rotn').dataset.last!==String(s.rotate_n)){$('#rotn').dataset.last=String(s.rotate_n);setRot(s.rotate_n,false);}
+  renderPicked();miscSummary();
+  {const up=s.update||{},ub=$('#b-upd');ub.textContent=up.new?('⬆ 更新あり v'+up.latest):('v'+(up.cur||''));ub.classList.toggle('gray',!up.new);
+   const au=$('#b-au');au.textContent='自動更新 '+(s.auto_update?'ON':'OFF');au.classList.toggle('itemon',!!s.auto_update);au.classList.toggle('gray',!s.auto_update);}
+  {const k=$('#b-kz');k.textContent='絆メーター確認 '+(s.kizuna_on?'ON':'OFF');k.classList.toggle('itemon',!!s.kizuna_on);k.classList.toggle('gray',!s.kizuna_on);}
+  {const b=$('#b-item');b.textContent='宝箱アイテム '+(s.item_on?'ON':'OFF');b.classList.toggle('itemon',!!s.item_on);b.classList.toggle('gray',!s.item_on);}
+  renderLog(s,false);
+  renderQo(s);
+}
+function setRot(n,send){setTimeout(miscSummary,0);n=Math.max(0,Math.min(99,parseInt(n)||0));$('#rotn').value=n;$('#rotu').textContent=n?'周ごと':'交代なし';$('.rot').classList.toggle('off',!n);if(S)S.rotate_n=n;if(send)api('/api/rotate',{n});}
+$('#b-rm').onclick=()=>setRot((parseInt($('#rotn').value)||0)-1,true);
+$('#b-rp').onclick=()=>setRot((parseInt($('#rotn').value)||0)+1,true);
+$('#rotn').addEventListener('change',()=>setRot($('#rotn').value,true));
+$('#b-au').onclick=async()=>{await api('/api/auto_update',{on:!(S&&S.auto_update)});tick();};
+$('#b-upd').onclick=async()=>{
+  const up=(S&&S.update)||{};
+  if(up.new){
+    if(!confirm('v'+up.latest+' に更新します。\n動いている周回は止まり、ツールが自動で再起動します。よろしいですか?'))return;
+    toast('更新しています…');const r=await api('/api/update_apply',{});toast((r&&r.msg)||'失敗しました');
+    if(r&&r.ok)setTimeout(()=>{try{window.close();}catch(e){}},2500);return;
+  }
+  toast('確認しています…');const r=await api('/api/update_check',{});toast((r&&r.msg)||'確認できませんでした');tick();
+};
+$('#b-kz').onclick=async()=>{await api('/api/kizuna',{on:!(S&&S.kizuna_on)});tick();};
+$('#b-item').onclick=async()=>{await api('/api/item',{on:!(S&&S.item_on)});tick();};
+$('#b-all').onclick=async()=>{const any=S&&S.instances.some(x=>x.running);const r=await api(any?'/api/stop':'/api/start',{idx:'all'});if(r.msg)toast(r.msg);tick();};
+$('#b-log').onclick=()=>{const l=$('#logbox');const open=l.style.display==='none';l.style.display=open?'block':'none';$('#b-log').textContent=open?'閉じる':'開く';if(S)renderLog(S,true);};
+
+
+/* ---------- タブ(周回 / その他) ---------- */
+function setTab(t){
+  if(IS_MINI_PAGE)t='main';
+  document.body.classList.toggle('tab-other',t==='other');
+  $$('.tab').forEach(b=>b.classList.toggle('on',b.dataset.tab===t));
+  try{localStorage.setItem('tab',t);}catch(e){}
+}
+$$('.tab').forEach(b=>b.onclick=()=>setTab(b.dataset.tab));
+
+/* ---------- その他: 周回機能(1つだけON) ---------- */
+function renderQo(s){
+  const modes=s.qo_modes||[];const busy=s.instances.some(x=>x.running&&x.qo);
+  const mb=$('#qoModes');
+  if(mb.children.length!==modes.length){
+    mb.innerHTML='';
+    modes.forEach(m=>{const b=document.createElement('button');b.className='chip gray';b.dataset.id=m.id;
+      b.onclick=async()=>{const on=S&&S.qo_mode===m.id;const r=await api('/api/qo_mode',{mode:on?'':m.id});if(r&&r.msg)toast(r.msg);tick();};mb.appendChild(b);});
+  }
+  [...mb.children].forEach((b,i)=>{const m=modes[i],on=s.qo_mode===m.id;b.textContent=m.name+' '+(on?'ON':'OFF');b.classList.toggle('itemon',on);b.classList.toggle('gray',!on);b.style.opacity=(busy&&!on)?.45:1;});
+  const cur=modes.find(m=>m.id===s.qo_mode);
+  $('#qoDesc').textContent=cur?cur.desc:'周回機能をONにすると、ここから台ごとに開始できます。';
+  const box=$('#qoRows');
+  if(!box.children.length){
+    [0,1,2].forEach(i=>{
+      const d=document.createElement('div');d.className='qoi';d.dataset.i=i;
+      d.innerHTML='<span class="num" style="--c:var(--c'+i+')">'+(i+1)+'</span><span class="qs"></span><button class="rb"></button>';
+      d.querySelector('.rb').onclick=async()=>{const it=S&&S.instances[i];if(!it)return;const run=it.running;
+        const r=await api(run?'/api/stop':'/api/quest_only',run?{idx:i}:{action:'start',idxs:[i]});if(r&&r.msg)toast(r.msg);tick();};
+      box.appendChild(d);
+    });
+  }
+  s.instances.forEach((it,i)=>{
+    const d=box.children[i];if(!d)return;
+    d.classList.toggle('run',it.running&&it.qo);
+    d.querySelector('.qs').textContent=(it.running&&it.qo)?it.status:(it.running?'周回中のため使えません':(it.qo_last||'待機中'));
+    const b=d.querySelector('.rb');b.textContent=it.running?'停止':'開始';b.disabled=(it.running&&!it.qo)||(!it.running&&!s.qo_mode);
+  });
+  const bb=$('#b-qo');bb.textContent=busy?'全台停止':'全台開始';bb.classList.toggle('stop',busy);bb.disabled=!busy&&!s.qo_mode;
+}
+$('#b-qo').onclick=async()=>{
+  const busy=S&&S.instances.some(x=>x.running&&x.qo);
+  const r=await api('/api/quest_only',busy?{action:'stop'}:{action:'start',idxs:[0,1,2]});
+  if(r&&r.msg)toast(r.msg);tick();
+};
+
+/* ---------- 画面の更新(1秒) ---------- */
+const shotBusy=[false,false,false];
+function refreshShot(i){
+  if(shotBusy[i])return;shotBusy[i]=true;
+  const im=new Image();const d=$('.inst[data-i="'+i+'"] .shot');
+  im.onload=()=>{d.querySelector('img').src=im.src;d.classList.remove('bad');shotBusy[i]=false;};
+  im.onerror=()=>{d.classList.add('bad');shotBusy[i]=false;};
+  im.src='/api/shot?i='+i+'&t='+Date.now();
+}
+let zoomI=-1,zoomBusy=false,zoomHold=null;
+function zoomOpen(){return $('#m-zoom').classList.contains('open');}
+function openZoom(i){zoomI=i;$('#zt').textContent=(i+1)+'台目の画面';openM('m-zoom');refreshZoom();
+  api('/api/hold',{idx:i,on:true});clearInterval(zoomHold);zoomHold=setInterval(()=>{if(zoomOpen())api('/api/hold',{idx:zoomI,on:true});},5000);}
+function releaseZoom(){clearInterval(zoomHold);zoomHold=null;if(zoomI>=0)api('/api/hold',{idx:zoomI,on:false});}
+function refreshZoom(){if(zoomI<0||zoomBusy||!zoomOpen())return;zoomBusy=true;
+  const im=new Image();im.onload=()=>{$('#zimg').src=im.src;zoomBusy=false;};im.onerror=()=>{zoomBusy=false;};im.src='/api/shot?i='+zoomI+'&z=1&t='+Date.now();}
+setInterval(refreshZoom,700);
+new MutationObserver(()=>{if(!zoomOpen()&&zoomHold)releaseZoom();}).observe($('#m-zoom'),{attributes:true,attributeFilter:['class']});
+(function(){const img=$('#zimg'),dot=$('#zdot'),box=$('#zbox');let st=null;
+  const pt=e=>{const r=img.getBoundingClientRect();return {x:Math.max(0,Math.min(431,(e.clientX-r.left)/r.width*432)),y:Math.max(0,Math.min(767,(e.clientY-r.top)/r.height*768)),px:e.clientX-box.getBoundingClientRect().left,py:e.clientY-box.getBoundingClientRect().top};};
+  const show=p=>{dot.style.left=p.px+'px';dot.style.top=p.py+'px';dot.style.display='block';};
+  box.addEventListener('pointerdown',e=>{e.preventDefault();box.setPointerCapture(e.pointerId);st={p:pt(e),t:Date.now()};show(st.p);});
+  box.addEventListener('pointermove',e=>{if(st)show(pt(e));});
+  box.addEventListener('pointerup',async e=>{if(!st)return;const a=st.p,b=pt(e),ms=Date.now()-st.t;st=null;
+    const dist=Math.hypot(b.x-a.x,b.y-a.y);
+    try{if(dist<12)await api('/api/tap',{idx:zoomI,x:Math.round(a.x),y:Math.round(a.y)});
+      else await api('/api/swipe',{idx:zoomI,x1:Math.round(a.x),y1:Math.round(a.y),x2:Math.round(b.x),y2:Math.round(b.y),ms:Math.max(120,Math.min(900,ms))});}catch(_){}
+    setTimeout(()=>{dot.style.display='none';},250);setTimeout(refreshZoom,400);setTimeout(refreshZoom,1100);});
+  box.addEventListener('pointercancel',()=>{st=null;dot.style.display='none';});
+  $('#z-back').onclick=async()=>{await api('/api/back',{idx:zoomI});setTimeout(refreshZoom,500);};
+})();
+let busy=false;
+async function tick(){
+  if(document.hidden||busy)return;busy=true;
+  try{const s=await api('/api/state');renderState(s);if(!s.local){for(let i=0;i<3;i++)refreshShot(i);refreshZoom();}}
+  catch(e){if(e.message!=='auth')$('#conn').classList.add('show');}
+  busy=false;
+}
+
+/* ---------- モーダル類 ---------- */
+$('#b-set').onclick=()=>{if(!S)return;const st=S.settings;
+  $('#s-adb').value=st.adb;[0,1,2].forEach(i=>$('#s-s'+i).value=S.instances[i].serial);
+  $('#s-key').value=S.key||'';
+  $('#s-btok').value='';$('#s-bchan').value='';$('#s-bown').value='';$('#s-bset').textContent='('+(S.bot_status||'')+')';$('#s-bch').textContent=S.bot_ids&&S.bot_ids[0]?'(設定済み)':'';$('#s-bow').textContent=S.bot_ids&&S.bot_ids[1]?'(設定済み)':'';
+  $('#s-durl').value='';$('#s-dset').textContent=S.discord_set?'(設定済み)':'(未設定)';$('#s-stuck').value=S.stuck_min;
+  $('#s-lan').checked=!!st.allow_lan;$('#ver').textContent='書庫周回ツール v'+S.version+' / ポート '+S.port;openM('m-set');};
+$('#b-save').onclick=async()=>{
+  const body={adb:$('#s-adb').value.trim(),serials:[0,1,2].map(i=>$('#s-s'+i).value.trim()),allow_lan:$('#s-lan').checked};
+  if(S.local&&$('#s-key').value.trim()!==S.key)body.key=$('#s-key').value.trim();
+  {const nb={stuck_min:parseInt($('#s-stuck').value)||0};const u=$('#s-durl').value.trim();if(u)nb.url=u;const nr=await api('/api/notify_settings',nb);if(!nr.ok){toast(nr.msg);return;}}
+  const r=await api('/api/settings',body);toast(r.msg||'保存しました');if(r.ok){closeM('m-set');tick();}};
+$('#b-kbn').onclick=async()=>{const r=await api('/api/kbnormal',{});toast(r.msg);};
+$('#b-dtest').onclick=async()=>{const u=$('#s-durl').value.trim();if(u){const nr=await api('/api/notify_settings',{url:u});if(!nr.ok){toast(nr.msg);return;}$('#s-durl').value='';}const r=await api('/api/discord_test',{});toast(r.msg);tick();};
+$('#b-dclr').onclick=async()=>{const r=await api('/api/discord_clear',{});toast(r.msg);tick();$('#s-dset').textContent='(未設定)';};
+async function botSave(){const nb={};const t=$('#s-btok').value.trim(),c=$('#s-bchan').value.trim(),o=$('#s-bown').value.trim();if(t)nb.token=t;if(c)nb.channel=c;if(o)nb.owner=o;
+  const r=await api('/api/bot_settings',nb);if(!r.ok){toast(r.msg);return false;}$('#s-btok').value='';$('#s-bchan').value='';$('#s-bown').value='';return true;}
+$('#b-bsave').onclick=async()=>{if(await botSave()){toast('保存しました。接続を確認します…');setTimeout(async()=>{await tick();$('#s-bset').textContent='('+(S.bot_status||'')+')';toast(S.bot_status||'');},2500);}};
+$('#b-btest').onclick=async()=>{if(!await botSave())return;const r=await api('/api/bot_test',{});toast(r.msg);await tick();$('#s-bset').textContent='('+(S.bot_status||'')+')';};
+$('#b-bclr').onclick=async()=>{const r=await api('/api/bot_clear',{});toast(r.msg);tick();$('#s-bset').textContent='(未設定)';};
+$('#b-kb').onclick=async()=>{const r=await api('/api/adbkb',{});toast(r.msg);};
+$('#b-copykey').onclick=async()=>{try{await navigator.clipboard.writeText($('#s-key').value);toast('コピーしました');}catch(e){toast(S.key);}};
+$('#b-newkey').onclick=async()=>{if(!confirm('アクセスキーを再発行します。スマホは新しいリンクで開き直す必要があります。よろしいですか?'))return;const r=await api('/api/newkey',{});toast(r.msg);await tick();$('#s-key').value=(S&&S.key)||'';};
+$('#b-dbg').onclick=async()=>{const r=await api('/api/open_debug',{});toast(r.msg);};
+addEventListener('pagehide',()=>{if(S&&S.local){try{navigator.sendBeacon('/api/bye',new Blob(['{}'],{type:'application/json'}));}catch(e){}}});
+const MINI_W=860,MINI_H=128;
+function winResize(w,hInner){try{resizeTo(w+(outerWidth-innerWidth),hInner+(outerHeight-innerHeight));}catch(e){}}
+/* 通常表示(/)とミニ表示(/mini)は別ウィンドウ。位置はブラウザが別々に覚えるので、画面をまたいでも互いに動かない */
+const IS_MINI_PAGE=location.pathname==='/mini';
+function placeMisc(){
+  const row=$('#miscRow');const on=document.body.classList.contains('mini');
+  const tgt=on?document.querySelector('.card:not(.inst):not(#misc):not(#logcard) .ct'):$('#miscBody');
+  if(tgt&&row.parentNode!==tgt){if(on)tgt.insertBefore(row,tgt.querySelector('.qr'));else tgt.appendChild(row);}
+}
+function miscSummary(){if(!S)return;$('#miscSum').textContent='宝箱 '+(S.item_on?'ON':'OFF')+' ・ 絆 '+(S.kizuna_on?'ON':'OFF')+' ・ ホスト交代 '+(S.rotate_n?S.rotate_n+'周ごと':'なし');}
+function setMisc(open){$('#miscBody').style.display=open?'block':'none';$('#b-misc').textContent=open?'閉じる':'開く';try{localStorage.setItem('miscOpen',open?'1':'');}catch(e){}}
+$('#b-misc').onclick=()=>setMisc($('#miscBody').style.display==='none');
+try{if(localStorage.getItem('miscOpen'))setMisc(true);}catch(e){}
+function applyMini(){
+  const on=IS_MINI_PAGE&&!(S&&!S.local);
+  document.body.classList.toggle('mini',on);
+  $('#b-mini').textContent=on?'元に戻す':'ミニ表示';
+  placeMisc();
+}
+let miniSized=false;
+function setMini(on){
+  const wasShown=document.body.style.visibility;
+  document.body.style.visibility='hidden';
+  api('/api/open_window',{kind:on?'mini':'normal'}).then(r=>{
+    if(!r||!r.ok){document.body.style.visibility=wasShown;toast('ウィンドウを開けませんでした');return;}
+    try{window.close();}catch(e){}
+    setTimeout(()=>{try{window.close();}catch(e){}},300);
+  });
+}
+try{setTab(localStorage.getItem('tab')||'main');}catch(e){setTab('main');}
+if(IS_MINI_PAGE){document.body.classList.add('mini');document.title='書庫周回ミニ';placeMisc();api('/api/pin_mini',{});}
+$('#b-mini').onclick=()=>setMini(!document.body.classList.contains('mini'));
+$('#b-quit').onclick=async()=>{if(!confirm('ツールを終了します。周回も止まります。よろしいですか?'))return;await api('/api/quit',{});document.body.innerHTML='<p style="padding:40px;text-align:center">ツールを終了しました</p>';};
+$('#b-phone').onclick=()=>{if(!S)return;const u=$('#urls');u.innerHTML='';
+  (S.urls||[]).forEach(x=>{const d=document.createElement('div');d.className='url';d.innerHTML='<b></b><button class="chip">コピー</button>';
+    d.querySelector('b').textContent=x.url+(x.label?'  ('+x.label+')':'');
+    d.querySelector('button').onclick=async()=>{try{await navigator.clipboard.writeText(x.url);toast('コピーしました');}catch(e){toast(x.url);}};u.appendChild(d);});
+  if(!(S.urls||[]).length)u.innerHTML='<p class="muted">アドレスを取得できませんでした。TailscaleのPC名または100.x.x.x のアドレスで ポート '+S.port+' を開いてください。</p>';
+  openM('m-phone');};
+$('#b-login').onclick=async()=>{const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key:$('#l-pin').value})}).then(x=>x.json());
+  if(r.ok){closeM('m-login');$('#l-pin').value='';tick();}else toast('キーが違います');};
+$('#l-pin').addEventListener('keydown',e=>{if(e.key==='Enter')$('#b-login').click();});
+
+dragScroll($('#attrChips'));dragScroll($('#diffChips'));
+buildInsts();buildChips();renderPicked();tick();setInterval(tick,1000);
+</script>
+</body>
+</html>
+"""
+
+
+if __name__ == "__main__":
+    sys.exit(main())

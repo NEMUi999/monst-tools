@@ -1,0 +1,10 @@
+{
+ "shoko_loop": {
+  "version": "5.5",
+  "sha256": "36cd19edc4fda3a20e2cd1b0beec6f63386936c32583d202b338c891169717ed"
+ },
+ "folder_swap": {
+  "version": "7.1",
+  "sha256": "f41ebde76b73fca51e83800db8a61a98f76c769be20bb5cf299d6c93c77563b6"
+ }
+}
