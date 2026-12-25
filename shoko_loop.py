@@ -71,7 +71,7 @@ GW_URL = "https://xn--eckwa2aa3a9c8j8bve9d.gamewith.jp/article/show/36025"  # Ga
 
 WEB_PORT = 8767                                          # スマホ操作/画面用のポート(固定)
 DEFAULT_ADB = r"C:\LDPlayer\LDPlayer9\adb.exe"
-APP_VERSION = "7.2"
+APP_VERSION = "7.3"
 
 REF_W, REF_H = 432, 768  # 画像認識・座標の基準解像度(スクショと同じ)
 
@@ -587,6 +587,8 @@ class Worker(threading.Thread):
                 except Exception:
                     pass
 
+    FAST_SCREENS = ("quest_select", "lib", "playtype", "method", "deck")
+
     def step(self):
         self.pause = 0.35
         img = self.dev.screenshot()
@@ -621,6 +623,8 @@ class Worker(threading.Thread):
                 self.tap("home_tab")
                 self.sleep(1.8)
                 return
+        if scr in self.FAST_SCREENS and FAST.streams.get(self.serial):
+            self.pause = 0.12                  # 画面取得が速いときは、出撃までの準備画面だけ素早く回す
         handler = getattr(self, "on_" + scr)
         handler(img, gray)
 
@@ -773,7 +777,7 @@ class Worker(threading.Thread):
         self.deck_miss = 0
         # 画面の切り替わりの途中で撮った画像だと、位置がずれて「一括編成」を押してしまう。
         # 少し待ってもう一度撮り、位置が動いていなければ押す
-        self.stop_ev.wait(0.3)
+        self.stop_ev.wait(0.12 if FAST.streams.get(self.serial) else 0.3)
         try:
             img2 = self.dev.screenshot()
         except AdbError:
@@ -785,7 +789,7 @@ class Worker(threading.Thread):
             return
         self.tap_tpl("sortie_btn", pos2, frac=0.22)
         self.set_status("出撃")
-        self.sleep(1.5)
+        self.wait_change("deck", 1.8)
 
     def set_item(self, on):
         self.item_on = bool(on)
@@ -931,7 +935,7 @@ class Worker(threading.Thread):
             return self.unexpected(img)
         self.set_status("クエスト選択 → 追憶の書庫")
         self.tap("shoko_icon")
-        self.sleep(1.8)
+        self.wait_change("quest_select", 2.0)
 
     def on_lib(self, img, gray):
         if self.role != ROLE_HOST:
@@ -963,24 +967,24 @@ class Worker(threading.Thread):
         self.set_status("書庫: 「%s」を検索 (%d回目)" % (self.monster, self.lib_tries))
         bx, by, bw, bh = box
         self.dev.tap(bx + random.uniform(-bw * 0.28, bw * 0.28), by + random.uniform(-bh * 0.22, bh * 0.22))   # 検索欄の中だけを押す
-        self.sleep(0.8)
+        self.sleep(0.5)
         try:
             self.dev.clear_text()
-            self.sleep(0.2)
+            self.sleep(0.15)
             self.dev.input_text(self.monster)
         except AdbError as e:
             self.log("文字入力に失敗: %s (ADBKeyboardの設定を確認)" % e)
-        self.sleep(0.6)
+        self.sleep(0.4)
         self.dev.keyevent(66)  # Enter
-        self.sleep(1.2)
+        self.sleep(0.9)
         if self.lib_tries <= 1:
             fn = self.save_debug(self.dev.screenshot(), "after_search")
             self.log("検索後の画面を保存: debug/%s" % fn)
         self.tap("first_result")
-        self.sleep(1.3)
         # 難易度の「詳細」ボタンの位置を見つけて、その行を押す(見つからなければ、決めた座標)
         row = None
-        for _ in range(3):
+        self.stop_ev.wait(0.35)
+        for _ in range(12):
             try:
                 im2 = self.dev.screenshot()
                 g2 = cv2.cvtColor(im2, cv2.COLOR_BGR2GRAY)
@@ -990,13 +994,13 @@ class Worker(threading.Thread):
                     break
             except AdbError:
                 pass
-            self.sleep(0.5)
+            self.stop_ev.wait(0.2)
         if row is not None:
             self.dev.tap(150 + random.randint(-90, 90), row + random.randint(-8, 8))
         else:
             self.log("難易度の行を画像で見つけられなかったため、決めた座標を押します")
             self.tap("diff_top_row")
-        self.sleep(1.8)
+        self.wait_change("lib", 2.0)
         if self.lib_tries >= 4:
             fn = self.save_debug(self.dev.screenshot(), "lib_fail")
             self.log("書庫から進めません。debug/%s を確認してください" % fn)
@@ -1007,14 +1011,14 @@ class Worker(threading.Thread):
             return self.unexpected(img)
         self.set_status("マルチ募集")
         self.tap("playtype_multi")
-        self.sleep(1.4)
+        self.wait_change("playtype", 1.6)      # 画面が変わったらすぐ次へ(固定で待たない)
 
     def on_method(self, img, gray):
         if self.role != ROLE_HOST:
             return self.unexpected(img)
         self.set_status("みんなと")
         self.tap("method_minna")
-        self.sleep(1.4)
+        self.wait_change("method", 1.6)
 
     # -- ゲスト専用の画面
     def on_list(self, img, gray):
