@@ -33,7 +33,7 @@ from urllib.parse import parse_qs, urlsplit
 # exeは「ランチャー」版(.pyを読み込んで動くもの)のときだけ、.pyを自分で置き換えられる。
 UPDATE_BASE = "https://raw.githubusercontent.com/NEMUi999/monst-tools/main/"
 UPDATE_NAME = "folder_swap"
-FS_VERSION = "7.6"
+FS_VERSION = "7.7"
 
 
 def _vkey(v):
@@ -2785,8 +2785,83 @@ def main():
     root.bind_all("<Button-4>", lambda e: list_canvas.yview_scroll(-1, "units"))
     root.bind_all("<Button-5>", lambda e: list_canvas.yview_scroll(1, "units"))
 
+    rows_reg = []
+    UI_HOOKS["rows"] = rows_reg
+    drag = {"on": False, "row": None, "tgt": None, "tick": None, "line": None}
+
+    def drag_target(ypos):
+        t = 0
+        for r in rows_reg:
+            try:
+                if ypos > r.winfo_rooty() + r.winfo_height() / 2:
+                    t = r.idx + 1
+            except tk.TclError:
+                pass
+        return t
+
+    def drag_line(t):
+        ln = drag["line"]
+        if ln is None or not ln.winfo_exists():
+            ln = drag["line"] = tk.Frame(inner, bg=ACCENT, height=S(3))
+        rows = [r for r in rows_reg if r.winfo_exists()]
+        if not rows:
+            return
+        if t >= len(rows):
+            y = rows[-1].winfo_y() + rows[-1].winfo_height()
+        else:
+            y = rows[t].winfo_y()
+        ln.place(x=S(4), y=max(0, y - S(1)), relwidth=1.0, width=-S(8), height=S(3))
+        ln.lift()
+
+    def drag_start(row):
+        drag.update(on=True, row=row, tgt=row.idx)
+        row.configure(cursor="fleur")
+        drag_tick()
+
+    def drag_update():
+        ypos = root.winfo_pointery()
+        drag["tgt"] = drag_target(ypos)
+        drag_line(drag["tgt"])
+
+    def drag_tick():
+        if not drag["on"]:
+            return
+        try:
+            ypos = root.winfo_pointery()
+            top = list_canvas.winfo_rooty()
+            bot = top + list_canvas.winfo_height()
+            if ypos < top + S(36):
+                list_canvas.yview_scroll(-1, "units")
+            elif ypos > bot - S(36):
+                list_canvas.yview_scroll(1, "units")
+            drag_update()
+        except tk.TclError:
+            pass
+        drag["tick"] = root.after(60, drag_tick)
+
+    def drag_finish():
+        row, t = drag["row"], drag["tgt"]
+        drag["on"] = False
+        if drag["tick"]:
+            try:
+                root.after_cancel(drag["tick"])
+            except Exception:
+                pass
+        ln = drag["line"]
+        if ln is not None:
+            try:
+                ln.destroy()
+            except Exception:
+                pass
+            drag["line"] = None
+        if row is None or t is None:
+            return
+        new = t - 1 if t > row.idx else t
+        if new != row.idx:
+            move_backup_to(row.idx, new)
+
     class BackupRow(tk.Canvas):
-        ICONS = (("edit", "✎"), ("up", "↑"), ("down", "↓"), ("del", "×"))
+        ICONS = (("edit", "✎"), ("top", "⤒"), ("up", "↑"), ("down", "↓"), ("bottom", "⤓"), ("del", "×"))
 
         def __init__(self, master, idx):
             b = cfg["backups"][idx]
@@ -2795,10 +2870,34 @@ def main():
                              cursor="hand2")
             self.idx = idx
             self._hover = False
+            self._press = None
+            rows_reg.append(self)
             self.bind("<Configure>", lambda e: self.redraw())
             self.bind("<Enter>", lambda e: self._set_hover(True))
             self.bind("<Leave>", lambda e: self._set_hover(False))
-            self.bind("<ButtonRelease-1>", self._click)
+            self.bind("<ButtonPress-1>", self._down)
+            self.bind("<B1-Motion>", self._drag)
+            self.bind("<ButtonRelease-1>", self._up)
+
+        # 並べ替えモードで、左の番号の丸をつかんで動かすと、好きな位置へ移せる(端に寄せると自動でスクロール)
+        def _down(self, e):
+            self._press = (e.x, e.y) if (sort_ui["on"] and e.x <= S(52)) else None
+
+        def _drag(self, e):
+            if self._press is None:
+                return
+            if not drag["on"] and abs(e.y - self._press[1]) > S(6):
+                drag_start(self)
+            if drag["on"]:
+                drag_update()
+
+        def _up(self, e):
+            if drag["on"]:
+                drag_finish()
+                self._press = None
+                return
+            self._press = None
+            self._click(e)
 
         def _set_hover(self, v):
             self._hover = v
@@ -2824,21 +2923,24 @@ def main():
             # 番号の丸（入る先の色）
             circle(self, S(30), cy, S(14), soft(color, 0.14), fill)
             self.create_text(S(30), cy, text=str(idx + 1), fill=color, font=F(9, True))
+            if sort_ui["on"]:
+                self.create_text(S(30), cy + S(21), text="⠿", fill=MUTED, font=F(7))      # つかめる印
             # 右側：並べ替え・削除
             # 並べ替えモードのときだけ、右側に ✎ ↑ ↓ × を出す
-            x = w - S(26) if sort_ui["on"] else w - S(12)
+            x = w - S(22) if sort_ui["on"] else w - S(12)
             for key, ch in (reversed(self.ICONS) if sort_ui["on"] else ()):
-                circle(self, x, cy, S(14), fill, fill, tags=(key, key + "_bg"))
+                circle(self, x, cy, S(13), fill, fill, tags=(key, key + "_bg"))
                 self.create_text(x, cy, text=ch, font=F(10, True) if key != "del" else F(9, True),
                                  fill=ERR if key == "del" else (ACCENT if key == "edit" else MUTED), tags=(key,))
                 self.tag_bind(key, "<Enter>", lambda e, kk=key: self._icon_hover(kk, True))
                 self.tag_bind(key, "<Leave>", lambda e, kk=key: self._icon_hover(kk, False))
-                x -= S(32)
+                x -= S(29)
             # 入る先のタグ
             right = x + S(10)
-            tgt = shorten(cfg["slots"][k]["name"], F(8, True), S(90))
-            tw = pill(self, right, cy, tgt, color, soft(color, 0.12), fill, F(8, True), anchor="e")
-            right -= tw + S(6)
+            if not sort_ui["on"]:  # 並べ替え中はボタンで幅を使うので、名前の邪魔にならないよう省く
+                tgt = shorten(cfg["slots"][k]["name"], F(8, True), S(90))
+                tw = pill(self, right, cy, tgt, color, soft(color, 0.12), fill, F(8, True), anchor="e")
+                right -= tw + S(6)
             if is_kz_max(b):
                 mw = pill(self, right, cy, "💖 MAX", "#D6336C", soft("#D6336C", 0.12), fill, F(8, True), anchor="e")
                 right -= mw + S(6)
@@ -2875,6 +2977,10 @@ def main():
                 click_backup(self.idx)
             elif "edit" in tags:
                 edit_backup(self.idx)
+            elif "top" in tags:
+                move_backup_to(self.idx, 0)
+            elif "bottom" in tags:
+                move_backup_to(self.idx, len(cfg["backups"]) - 1)
             elif "up" in tags:
                 move_backup(self.idx, -1)
             elif "down" in tags:
@@ -2911,6 +3017,18 @@ def main():
         for b in cfg["backups"]:
             if b["path"] == path:
                 b["last_used"] = time.strftime("%m/%d %H:%M")
+
+    UI_HOOKS["sort"] = lambda: toggle_sort()
+    UI_HOOKS["move_to"] = lambda i, n: move_backup_to(i, n)
+
+    def move_backup_to(idx, new):
+        bl = cfg["backups"]
+        new = max(0, min(len(bl) - 1, new))
+        if new == idx:
+            return
+        bl.insert(new, bl.pop(idx))
+        save_config(cfg)
+        draw_all()
 
     def move_backup(idx, step):
         j = idx + step
@@ -3074,11 +3192,13 @@ def main():
 
     def draw_backups():
         y = list_canvas.yview()[0]
+        rows_reg.clear()
+        drag["line"] = None
         for w in inner.winfo_children():
             w.destroy()
         sel = cfg["slots"][cfg["selected"]]
         if sort_ui["on"]:
-            backup_hint.config(text="↑↓で並べ替え（右上の「完了」で終わり）")
+            backup_hint.config(text="番号をつかんで移動")
         else:
             backup_hint.config(text=f"タップで「{sel['name']}」に上書き")
         if sort_ui["btn"] is not None:
