@@ -33,7 +33,7 @@ from urllib.parse import parse_qs, urlsplit
 # exeは「ランチャー」版(.pyを読み込んで動くもの)のときだけ、.pyを自分で置き換えられる。
 UPDATE_BASE = "https://raw.githubusercontent.com/NEMUi999/monst-tools/main/"
 UPDATE_NAME = "folder_swap"
-FS_VERSION = "7.5"
+FS_VERSION = "7.6"
 
 
 def _vkey(v):
@@ -304,6 +304,32 @@ def _skip_case(exclude):
 
 def is_full_backup(backup_dir):
     return any((Path(backup_dir) / l[2]).is_dir() for l in LOCS)
+
+
+UI_HOOKS = {}   # テスト用: 画面の中の操作を外から呼べるようにする
+
+
+def _natural_key(name):
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", name)]
+
+
+def list_backup_candidates(parent, registered_paths):
+    """親フォルダの中の、バックアップとして追加できるフォルダ一覧。[(フォルダ名, パス, 登録済みか)] を自然順で返す。
+    丸ごと形式(appdataなど)か、中にファイルが入っているフォルダが対象"""
+    out = []
+    try:
+        subs = [p for p in Path(parent).iterdir() if p.is_dir() and not p.name.startswith((".", "$"))]
+    except OSError:
+        return out
+    reg = {os.path.normcase(os.path.abspath(x)) for x in registered_paths}
+    for p in sorted(subs, key=lambda q: _natural_key(q.name)):
+        try:
+            ok = is_full_backup(p) or any(c.is_file() for c in p.iterdir())
+        except OSError:
+            ok = False
+        if ok:
+            out.append((p.name, str(p), os.path.normcase(os.path.abspath(str(p))) in reg))
+    return out
 
 
 def push_backup(adb, serial, pkg, backup_dir, names, launch, exclude, include=(), progress=None):
@@ -2630,8 +2656,93 @@ def main():
         draw_all()
         root.after(80, lambda: list_canvas.yview_moveto(1.0))
 
+    def add_backups_bulk():
+        p = filedialog.askdirectory(title="まとめて追加する元のフォルダを選択（中の各フォルダを、1つずつバックアップにします）")
+        if not p:
+            return
+        cands = list_backup_candidates(p, [b["path"] for b in cfg["backups"]])
+        if not cands:
+            if is_full_backup(p) or any(c.is_file() for c in Path(p).iterdir()):
+                dialog("まとめて追加できません",
+                       "選んだフォルダ自体がバックアップのようです。1つだけ追加するときは「＋ 追加」を使ってください。\n"
+                       "まとめて追加するときは、バックアップのフォルダがいくつも入っている「親のフォルダ」を選んでください。", cancel_text=None)
+            else:
+                dialog("まとめて追加できません", "追加できるフォルダが見つかりませんでした", cancel_text=None)
+            return
+        d, body = base_dialog("バックアップをまとめて追加",
+                              f"「{Path(p).name}」の中のフォルダです。追加するものにチェックを入れてください。")
+        wrap = tk.Frame(body, bg=BG, highlightthickness=1, highlightbackground=LINE)
+        wrap.pack(fill="x", pady=(S(8), 0))
+        cv = tk.Canvas(wrap, bg=BG, highlightthickness=0, bd=0, height=S(min(260, 34 * len(cands) + 6)), width=S(380))
+        vsb = ttk.Scrollbar(wrap, orient="vertical", command=cv.yview, style="Light.Vertical.TScrollbar")
+        lst = tk.Frame(cv, bg=BG)
+        lst.bind("<Configure>", lambda e: cv.configure(scrollregion=cv.bbox("all")))
+        cv.create_window((0, 0), window=lst, anchor="nw")
+        cv.configure(yscrollcommand=vsb.set)
+        cv.pack(side="left", fill="x", expand=True)
+        if len(cands) * 34 > 260:
+            vsb.pack(side="right", fill="y")
+        checks = []
+        for nm, path, reg in cands:
+            v = tk.BooleanVar(value=not reg)
+            cb = tk.Checkbutton(lst, text=nm + ("　（登録済み）" if reg else ""), variable=v, bg=BG, activebackground=BG,
+                                fg=MUTED if reg else TEXT, font=F(10), anchor="w", state="disabled" if reg else "normal")
+            cb.pack(fill="x", padx=S(8), pady=S(2))
+            checks.append((nm, path, v, reg))
+
+        def mouse(e):
+            cv.yview_scroll(-1 if e.delta > 0 else 1, "units")
+        cv.bind("<MouseWheel>", mouse)
+        lst.bind("<MouseWheel>", mouse)
+        sel = tk.Frame(body, bg=CARD)
+        sel.pack(fill="x", pady=(S(6), 0))
+
+        def set_all(on):
+            for _n, _p, v, reg in checks:
+                if not reg:
+                    v.set(on)
+        RoundButton(sel, "すべて選ぶ", lambda: set_all(True), height=28, width=96, font=F(9, True), color=GRAY_BTN,
+                    hover=GRAY_BTN_HOVER, fg=TEXT, bg=CARD).pack(side="left")
+        RoundButton(sel, "すべて外す", lambda: set_all(False), height=28, width=96, font=F(9, True), color=GRAY_BTN,
+                    hover=GRAY_BTN_HOVER, fg=TEXT, bg=CARD).pack(side="left", padx=(S(6), 0))
+        tk.Label(body, text="名前のつけかた", bg=CARD, fg=SUB, font=F(9, True)).pack(anchor="w", pady=(S(12), S(2)))
+        mode = tk.StringVar(value="folder")
+        tk.Radiobutton(body, text="フォルダ名のまま登録する", variable=mode, value="folder", bg=CARD, activebackground=CARD,
+                       fg=TEXT, font=F(10), anchor="w").pack(fill="x")
+        tk.Radiobutton(body, text="1件ずつ名前を付けながら登録する（フォルダ名が入力欄に入ります）", variable=mode, value="ask",
+                       bg=CARD, activebackground=CARD, fg=TEXT, font=F(10), anchor="w").pack(fill="x")
+
+        def collect():
+            chosen = [(n, pth) for n, pth, v, reg in checks if v.get() and not reg]
+            if not chosen:
+                return None
+            return {"items": chosen, "mode": mode.get()}
+        res = finish_dialog(d, collect, ok_text="追加する")
+        if not res:
+            return
+        added = 0
+        total = len(res["items"])
+        for i, (nm, pth) in enumerate(res["items"], 1):
+            name = nm
+            if res["mode"] == "ask":
+                got = dialog("名前を付ける", f"（{i}/{total}）このバックアップの表示名（空欄ならフォルダ名）\n空欄でキャンセルすると、この1件は追加しません",
+                             entry_text=nm)
+                if got is None:
+                    continue
+                name = got.strip() or nm
+            cfg["backups"].append({"name": name, "path": pth, "memo": "", "last_used": ""})
+            added += 1
+        if added:
+            save_config(cfg)
+            draw_all()
+            root.after(80, lambda: list_canvas.yview_moveto(1.0))
+        set_status(f"{added}件のバックアップを追加しました", "ok")
+
+    UI_HOOKS["add_bulk"] = add_backups_bulk
     RoundButton(head, "＋ 追加", add_backup, height=30, width=78, font=F(9, True),
                 color=ACCENT_SOFT, hover=soft(ACCENT, 0.2), fg=ACCENT).pack(side="right")
+    RoundButton(head, "まとめて追加", add_backups_bulk, height=30, width=104, font=F(9, True),
+                color=ACCENT_SOFT, hover=soft(ACCENT, 0.2), fg=ACCENT).pack(side="right", padx=(0, S(6)))
 
     def toggle_sort():
         sort_ui["on"] = not sort_ui["on"]
