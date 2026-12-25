@@ -71,7 +71,7 @@ GW_URL = "https://xn--eckwa2aa3a9c8j8bve9d.gamewith.jp/article/show/36025"  # Ga
 
 WEB_PORT = 8767                                          # スマホ操作/画面用のポート(固定)
 DEFAULT_ADB = r"C:\LDPlayer\LDPlayer9\adb.exe"
-APP_VERSION = "7.1"
+APP_VERSION = "7.2"
 
 REF_W, REF_H = 432, 768  # 画像認識・座標の基準解像度(スクショと同じ)
 
@@ -109,9 +109,11 @@ TEMPLATE_SPECS = {
     "disc_text":        ((60, 320, 380, 420),  0.80),   # 「参加していた募集リストとの接続が切れました」
     "disc_refresh":     ((100, 430, 340, 540), 0.70),   # そのダイアログの「再検索」
     "ok_news":          ((60, 560, 380, 740),  0.75),   # アカウント入れ替え後に出る「お知らせ」のOK
+    "diff_btn":         ((330, 325, 405, 400), 0.80),   # 書庫: クエストを選んだ後に出る、一番上の難易度の「詳細」ボタン
 }
 
 EMBEDDED_TEMPLATES = {
+    "diff_btn": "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",
     "ok_news": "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",
 }
 
@@ -321,6 +323,26 @@ class Device:
 
     def shell(self, *args):
         return self._run(["shell"] + list(args)).decode("utf-8", "ignore")
+
+
+def find_search_box(img):
+    """書庫の「モンスター名で検索」の入力欄(明るい灰色の横長の枠)を、色と形で探す。(中心x, 中心y, 幅, 高さ)かNone"""
+    x0, y0, x1, y1 = 0, 250, 345, 335
+    roi = img[y0:y1, x0:x1]
+    mn = roi.min(axis=2)
+    mx = roi.max(axis=2)
+    mask = ((mn > 165) & ((mx.astype(np.int16) - mn) < 28)).astype(np.uint8) * 255
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (25, 9)))
+    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    best = None
+    for c in cnts:
+        x, y, w, h = cv2.boundingRect(c)
+        if w >= 200 and 20 <= h <= 46 and (best is None or w * h > best[2] * best[3]):
+            best = (x, y, w, h)
+    if best is None:
+        return None
+    x, y, w, h = best
+    return (x0 + x + w / 2.0, y0 + y + h / 2.0, w, h)
 
 
 # ---------------------------------------------------------------- 画像認識
@@ -919,9 +941,28 @@ class Worker(threading.Thread):
             self.log("モンスター名が未入力のため書庫で待機中(入力して開始し直してください)")
             self.sleep(3)
             return
+        box = find_search_box(img)
+        if box is None:
+            # 入力欄が見えない: 難易度の選択が開いたままなら、そこから進める。それ以外は、何も押さずに待つ(誤タップを防ぐ)
+            sc, pos = self.m.best(gray, "diff_btn")
+            if sc >= self.m.t["diff_btn"][2]:
+                self.set_status("書庫: 難易度の選択が開いているので進めます")
+                self.log("書庫: 入力欄は見えないが難易度の選択が開いているので、そこから進めます")
+                self.dev.tap(150 + random.randint(-90, 90), pos[1] + random.randint(-8, 8))
+                self.sleep(1.8)
+                return
+            self.lib_miss = getattr(self, "lib_miss", 0) + 1
+            self.set_status("書庫: 入力欄が見つかりません(待機)")
+            if self.lib_miss in (1, 5):
+                fn = self.save_debug(img, "lib_nobox")
+                self.log("書庫の検索欄が見つからないため、押さずに待ちます。debug/%s" % fn)
+            self.sleep(1.0)
+            return
+        self.lib_miss = 0
         self.lib_tries += 1
         self.set_status("書庫: 「%s」を検索 (%d回目)" % (self.monster, self.lib_tries))
-        self.tap("search_box")
+        bx, by, bw, bh = box
+        self.dev.tap(bx + random.uniform(-bw * 0.28, bw * 0.28), by + random.uniform(-bh * 0.22, bh * 0.22))   # 検索欄の中だけを押す
         self.sleep(0.8)
         try:
             self.dev.clear_text()
@@ -937,7 +978,24 @@ class Worker(threading.Thread):
             self.log("検索後の画面を保存: debug/%s" % fn)
         self.tap("first_result")
         self.sleep(1.3)
-        self.tap("diff_top_row")
+        # 難易度の「詳細」ボタンの位置を見つけて、その行を押す(見つからなければ、決めた座標)
+        row = None
+        for _ in range(3):
+            try:
+                im2 = self.dev.screenshot()
+                g2 = cv2.cvtColor(im2, cv2.COLOR_BGR2GRAY)
+                sc, pos = self.m.best(g2, "diff_btn")
+                if sc >= self.m.t["diff_btn"][2]:
+                    row = pos[1]
+                    break
+            except AdbError:
+                pass
+            self.sleep(0.5)
+        if row is not None:
+            self.dev.tap(150 + random.randint(-90, 90), row + random.randint(-8, 8))
+        else:
+            self.log("難易度の行を画像で見つけられなかったため、決めた座標を押します")
+            self.tap("diff_top_row")
         self.sleep(1.8)
         if self.lib_tries >= 4:
             fn = self.save_debug(self.dev.screenshot(), "lib_fail")
