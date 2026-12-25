@@ -71,7 +71,7 @@ GW_URL = "https://xn--eckwa2aa3a9c8j8bve9d.gamewith.jp/article/show/36025"  # Ga
 
 WEB_PORT = 8767                                          # スマホ操作/画面用のポート(固定)
 DEFAULT_ADB = r"C:\LDPlayer\LDPlayer9\adb.exe"
-APP_VERSION = "7.0"
+APP_VERSION = "7.1"
 
 REF_W, REF_H = 432, 768  # 画像認識・座標の基準解像度(スクショと同じ)
 
@@ -1893,25 +1893,50 @@ def fast_libs_text():
     return "未導入: " + ", ".join(miss) if miss else "導入済み"
 
 
+_JAR_LOCK = threading.Lock()
+
+
+def _jar_ok(p):
+    try:
+        with open(p, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest() == JAR_SHA256
+    except OSError:
+        return False
+
+
 def _jar_path():
-    """同梱のscrcpy-serverを、ユーザー領域に書き出して、そのパスを返す"""
-    import hashlib
+    """同梱のscrcpy-serverを、ユーザー領域に書き出して、そのパスを返す(3台が同時に呼んでも壊れないように、順番に処理する)"""
+    with _JAR_LOCK:
+        return _jar_path2()
+
+
+def _jar_path2():
     base = os.environ.get("APPDATA") or os.path.expanduser("~")
     d = os.path.join(base, "shoko_loop")
     os.makedirs(d, exist_ok=True)
     p = os.path.join(d, SCRCPY_JAR)
-    try:
-        with open(p, "rb") as f:
-            if hashlib.sha256(f.read()).hexdigest() == JAR_SHA256:
-                return p
-    except OSError:
-        pass
+    if _jar_ok(p):
+        return p
     data = base64.b64decode(JAR_B64)
     if hashlib.sha256(data).hexdigest() != JAR_SHA256:
         raise RuntimeError("同梱のscrcpy-serverが壊れています")
-    with open(p + ".tmp", "wb") as f:
+    tmp = "%s.%d.tmp" % (p, os.getpid())
+    with open(tmp, "wb") as f:
         f.write(data)
-    os.replace(p + ".tmp", p)
+    for _ in range(10):                       # 別のソフトが一瞬つかんでいても、少し待ってやり直す
+        try:
+            os.replace(tmp, p)
+            break
+        except OSError:
+            if _jar_ok(p):                    # すでに正しいファイルがあれば、それで足りる
+                break
+            time.sleep(0.2)
+    try:
+        os.remove(tmp)
+    except OSError:
+        pass
+    if not _jar_ok(p):
+        raise RuntimeError("scrcpy-serverを書き出せませんでした")
     return p
 
 
@@ -2087,6 +2112,11 @@ class FastRegistry:
             if os.path.isabs(adb_path) and os.path.exists(adb_path):
                 os.environ["ADBUTILS_ADB_PATH"] = adb_path      # 別のadbを勝手に起動して競合しないように
         on = bool(enabled) and fast_libs_ok() and not os.environ.get("SHOKO_NO_FAST")
+        if on:
+            try:
+                _jar_path()                         # 先に1回だけ書き出しておく
+            except Exception:
+                pass
         if self.enabled and not on:
             self.stop_all()
         self.enabled = on
