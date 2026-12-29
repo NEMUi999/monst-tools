@@ -33,7 +33,7 @@ from urllib.parse import parse_qs, urlsplit
 # exeは「ランチャー」版(.pyを読み込んで動くもの)のときだけ、.pyを自分で置き換えられる。
 UPDATE_BASE = "https://raw.githubusercontent.com/NEMUi999/monst-tools/main/"
 UPDATE_NAME = "folder_swap"
-FS_VERSION = "7.7"
+FS_VERSION = "7.8"
 
 
 def _vkey(v):
@@ -112,7 +112,8 @@ def app_icon_path(name):
     return ""
 
 CONFIG_PATH = Path.home() / ".folder_swap_config.json"
-SLOT_COUNT = 3
+MAX_SLOTS = 3          # 台の設定は最大3台ぶん保存しておく
+SLOT_COUNT = 3         # いま1セットに入れる台数（2 か 3。load_config / 切替で書き換わる）
 DEFAULT_PKG = "jp.co.mixi.monsterstrike"
 DEFAULT_FILES = "data10.bin"
 REMOTE_TMP = "/data/local/tmp"
@@ -1313,7 +1314,7 @@ class KizunaFlow:
         self.t0 = time.time()
         self._rm("stopped.json", "swapped.json", "swap_failed.json")
         self._write("command.json", {"cmd": "stop_for_swap", "id": self.id, "time": time.time()})
-        self.say("💖 3台ともMAX → 周回ツールが止まるのを待っています", "info")
+        self.say("💖 %d台ともMAX → 周回ツールが止まるのを待っています" % SLOT_COUNT, "info")
         self.schedule(500, self._poll_stopped)
         return True
 
@@ -1333,7 +1334,7 @@ class KizunaFlow:
                 return
             if j.get("refused"):
                 self.active = False
-                self.say("3台ともMAXですが、周回ツールが入れ替えに応じなかったため見送りました（絆メーター確認がOFFか、周回が動いていません）", "info")
+                self.say("%d台ともMAXですが、周回ツールが入れ替えに応じなかったため見送りました（絆メーター確認がOFFか、周回が動いていません）" % SLOT_COUNT, "info")
                 return
             self._try_swap(0)
             return
@@ -1342,7 +1343,7 @@ class KizunaFlow:
             self.active = False
             why = self._why_no_reply()
             self.say("周回ツールが止まらなかったため、入れ替えを見送りました（%s）" % why, "error")
-            self.notify("⚠ 3台ともMAXでしたが、入れ替えを見送りました（%s）" % why)
+            self.notify("⚠ %d台ともMAXでしたが、入れ替えを見送りました（%s）" % (SLOT_COUNT, why))
             return
         self.schedule(500, self._poll_stopped)
 
@@ -1372,7 +1373,7 @@ class KizunaFlow:
         self.active = False
         if ok:
             self._write("swapped.json", {"id": self.id})
-            self.notify("🔄 3台とも💖MAXだったので、次のセットに入れ替えました\n" + text)
+            self.notify("🔄 %d台とも💖MAXだったので、次のセットに入れ替えました\n" % SLOT_COUNT + text)
         else:
             self._write("swap_failed.json", {"id": self.id, "msg": text})
             self.notify("⚠ 次のセットへの入れ替えに失敗しました\n" + text)
@@ -1711,9 +1712,13 @@ def load_config(data=None):
                          "memo": str(b.get("memo", "")), "last_used": str(b.get("last_used", "")),
                          "kz": str(b.get("kz", ""))})
 
+    global SLOT_COUNT
+    per = data.get("per_set", 3)
+    per = per if per in (2, 3) else 3
+    SLOT_COUNT = per
     slots = []
     old = data.get("slots", [])
-    for i in range(SLOT_COUNT):
+    for i in range(MAX_SLOTS):
         base = empty_slot(i)
         s = old[i] if i < len(old) else {}
         if s.get("serial"):  # v6以降の設定だけ引き継ぐ
@@ -1736,7 +1741,7 @@ def load_config(data=None):
         st["ldconsole"] = find_ldconsole(st["adb"]) or st["ldconsole"]
 
     sel = data.get("selected", 0)
-    if not isinstance(sel, int) or not 0 <= sel < SLOT_COUNT:
+    if not isinstance(sel, int) or not 0 <= sel < per:
         sel = 0
     group = data.get("group", 0)
     if not isinstance(group, int) or group < 0:
@@ -1745,14 +1750,18 @@ def load_config(data=None):
     if not (isinstance(mini_pos, list) and len(mini_pos) == 2 and all(isinstance(v, int) for v in mini_pos)):
         mini_pos = None
     slots_open = data.get("slots_open", True) is not False  # 上書きLDPlayerの欄を開いているか
-    return {"settings": st, "slots": slots, "backups": uniq, "selected": sel, "group": group,
+    return {"settings": st, "slots": slots[:per], "slots_spare": slots[per:], "per_set": per,
+            "backups": uniq, "selected": sel, "group": group,
             "mini_pos": mini_pos, "slots_open": slots_open}
 
 
 def save_config(cfg):
     try:
+        out = dict(cfg)
+        out["slots"] = list(cfg["slots"]) + list(cfg.get("slots_spare") or [])  # 使っていない台の設定も残す
+        out.pop("slots_spare", None)
         with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, ensure_ascii=False, indent=2)
+            json.dump(out, f, ensure_ascii=False, indent=2)
     except Exception:
         pass
 
@@ -1842,7 +1851,7 @@ h2{font-size:14px;color:#555;margin:16px 0 6px}
 <div class="shots" id="shots"></div>
 <div class="bar"><span>上書きするLDPlayer</span></div>
 <div class="slots" id="slots"></div>
-<div class="row"><button class="bt ghost" onclick="act('next')">次のセットへ</button><button class="bt ghost" onclick="act('start3')">▶ 3台起動</button></div>
+<div class="row"><button class="bt ghost" onclick="act('next')">次のセットへ</button><button class="bt ghost" id="startbtn" onclick="act('start3')">▶ 3台起動</button></div>
 <h2>バックアップ（選んでいる台に入れます）</h2>
 <div id="bks"></div>
 <script>
@@ -1867,6 +1876,7 @@ async function refresh() {
   try {
     const s = await api("/api/state");
     document.getElementById("msg").textContent = s.busy ? ("処理中… " + (s.status || "")) : (s.status || "");
+    document.getElementById("startbtn").textContent = "▶ " + s.slots.length + "台起動";
     document.getElementById("slots").innerHTML = s.slots.map((sl, i) =>
       `<div class="slot ${i === s.selected ? "sel" : ""}" onclick="act('select',${i})">
          <b>${i + 1}台目</b>
@@ -2325,8 +2335,8 @@ def main():
     header = tk.Frame(root, bg=BG)
     header.pack(fill="x", padx=S(18), pady=(S(16), 0))
     tk.Label(header, text="データ入れ替え", bg=BG, fg=TEXT, font=F(15, True)).pack(anchor="w")
-    tk.Label(header, text="LDPlayer 3台のデータをまとめて入れ替え", bg=BG, fg=SUB,
-             font=F(8)).pack(anchor="w", pady=(S(1), 0))
+    sub_lbl = tk.Label(header, text="", bg=BG, fg=SUB, font=F(8))
+    sub_lbl.pack(anchor="w", pady=(S(1), 0))
     upd_st = {"info": None, "busy": False}
     upd_box = tk.Frame(header, bg=BG)
     upd_box.place(relx=1.0, rely=0.0, anchor="ne")
@@ -2424,8 +2434,8 @@ def main():
     btn_row.pack(fill="x", padx=S(18), pady=(S(10), 0))
     RoundButton(btn_row, "⚙ 設定", lambda: open_settings(), height=28, width=62, color=GRAY_BTN,
                 hover=GRAY_BTN_HOVER, fg=TEXT, font=F(8, True)).pack(side="right")
-    RoundButton(btn_row, "▶ 3台起動", lambda: start_all(), height=28, width=84, font=F(8, True)
-                ).pack(side="right", padx=(0, S(4)))
+    start_btn = RoundButton(btn_row, "▶ 3台起動", lambda: start_all(), height=28, width=84, font=F(8, True))
+    start_btn.pack(side="right", padx=(0, S(4)))
     RoundButton(btn_row, "🔄 更新", lambda: open_refresh(), height=28, width=62, color=GRAY_BTN,
                 hover=GRAY_BTN_HOVER, fg=TEXT, font=F(8, True)).pack(side="right", padx=(0, S(4)))
     RoundButton(btn_row, "🔍 探す", lambda: open_finder(), height=28, width=62, color=soft(ACCENT, 0.1),
@@ -2576,11 +2586,59 @@ def main():
                 select_slot(self.i)
 
     slot_cards = []
-    for i in range(SLOT_COUNT):
-        c = SlotCard(slot_row, i)
-        c.grid(row=0, column=i, sticky="nsew", padx=S(4))
-        slot_row.columnconfigure(i, weight=1, uniform="slot")
-        slot_cards.append(c)
+
+    def build_slot_cards():
+        for c in slot_cards:
+            try:
+                c.destroy()
+            except Exception:
+                pass
+        slot_cards.clear()
+        for i in range(MAX_SLOTS):
+            slot_row.columnconfigure(i, weight=1 if i < SLOT_COUNT else 0, uniform="slot" if i < SLOT_COUNT else "")
+        for i in range(SLOT_COUNT):
+            c = SlotCard(slot_row, i)
+            c.grid(row=0, column=i, sticky="nsew", padx=S(4))
+            slot_cards.append(c)
+
+    build_slot_cards()
+
+    def refresh_per_set_text():
+        sub_lbl.config(text=f"LDPlayer {SLOT_COUNT}台のデータをまとめて入れ替え")
+        start_btn.config_button(text=f"▶ {SLOT_COUNT}台起動")
+        for n, b in per_btns.items():
+            on = n == SLOT_COUNT
+            b.color = b.hover_color = ACCENT if on else GRAY_BTN
+            b.fg = "#ffffff" if on else TEXT
+            b.redraw()
+
+    def set_per_set(n):
+        global SLOT_COUNT
+        if n == SLOT_COUNT or n not in (2, 3):
+            return
+        if state["busy"]:
+            set_status("実行中の処理が終わってから切り替えてください", "error")
+            return
+        allsl = list(cfg["slots"]) + list(cfg.get("slots_spare") or [])
+        cfg["slots"], cfg["slots_spare"] = allsl[:n], allsl[n:]
+        cfg["per_set"] = n
+        SLOT_COUNT = n
+        if cfg["selected"] >= n:
+            cfg["selected"] = 0
+        cfg["group"] = 0
+        save_config(cfg)
+        build_slot_cards()
+        refresh_per_set_text()
+        draw_all()
+        set_status(f"1セット {n}台モードにしました（セットは上から{n}つずつ）", "ok")
+
+    per_btns = {}
+    for _n in (3, 2):
+        _b = RoundButton(slot_head, f"{_n}台", lambda n=_n: set_per_set(n), height=26, width=44,
+                         color=GRAY_BTN, hover=GRAY_BTN_HOVER, fg=TEXT, font=F(8, True))
+        _b.pack(side="right", padx=(0, S(4)))
+        per_btns[_n] = _b
+    UI_HOOKS["per_set"] = set_per_set
 
     def select_slot(i):
         cfg["selected"] = i
@@ -3200,14 +3258,14 @@ def main():
         if sort_ui["on"]:
             backup_hint.config(text="番号をつかんで移動")
         else:
-            backup_hint.config(text=f"タップで「{sel['name']}」に上書き")
+            backup_hint.config(text=f"タップで{cfg['selected'] + 1}台目に上書き")
         if sort_ui["btn"] is not None:
             sort_ui["btn"].config_button(text="完了" if sort_ui["on"] else "編集")
         bl = cfg["backups"]
         if not bl:
             tk.Label(inner, text="バックアップがまだありません", bg=BG, fg=TEXT,
                      font=F(11, True)).pack(pady=(S(36), S(4)))
-            tk.Label(inner, text="上の各LDPlayerの「保存」で今のデータを取り込むか、\n右上の「＋ 追加」でフォルダを登録してください\n上から3つずつが1セットになります",
+            tk.Label(inner, text="上の各LDPlayerの「保存」で今のデータを取り込むか、\n右上の「＋ 追加」でフォルダを登録してください\n上から" + str(SLOT_COUNT) + "つずつが1セットになります",
                      bg=BG, fg=SUB, font=F(9), justify="center").pack()
             return
         n = group_count(bl)
@@ -3378,7 +3436,7 @@ def main():
         rot_info.config(text=f"いま SET {cur + 1}")
         rot_sub.config(text=f"／ 全{n}セット")
         if len(bl) % SLOT_COUNT:
-            rot_warn.config(text=f"※ バックアップが{len(bl)}個で、3の倍数ではありません")
+            rot_warn.config(text=f"※ バックアップが{len(bl)}個で、{SLOT_COUNT}の倍数ではありません")
             rot_warn.pack(fill="x", padx=S(22), pady=(S(6), 0), before=run_btn)
         run_btn.config_button(text=f"次のセットへ　SET {nxt + 1}（{s}〜{e}）", enabled=True)
 
@@ -3927,7 +3985,7 @@ def main():
                 seen.add(sl["serial"])
                 slots.append(dict(sl))
         set_busy(True)
-        set_status("3台を起動しています…")
+        set_status(f"{len(slots)}台を起動しています…")
         prog = make_progress("▶ ")
         tool_hwnd, tool_px = None, 0  # このツールの窓（Windowsのみ）。右端に並べるため
         if sys.platform == "win32":
@@ -4443,6 +4501,7 @@ def main():
         draw_backups()
         draw_rotation()
 
+    refresh_per_set_text()
     draw_all()
     first = check_ready(cfg)
     if first:
