@@ -33,7 +33,7 @@ from urllib.parse import parse_qs, urlsplit
 # exeは「ランチャー」版(.pyを読み込んで動くもの)のときだけ、.pyを自分で置き換えられる。
 UPDATE_BASE = "https://raw.githubusercontent.com/NEMUi999/monst-tools/main/"
 UPDATE_NAME = "folder_swap"
-FS_VERSION = "7.8"
+FS_VERSION = "7.9"
 
 
 def _vkey(v):
@@ -1730,7 +1730,7 @@ def load_config(data=None):
 
     st = {"adb": "", "pkg": DEFAULT_PKG, "files": DEFAULT_FILES, "exclude": DEFAULT_EXCLUDE, "include": "",
           "launch": True, "backup_dir": "", "writeback": True, "shot": True, "shot_wait": "20",
-          "ldconsole": "", "account_files": [], "remote_token": "", "discord_url": "", "kz_notice": "", "auto_update": True}
+          "ldconsole": "", "account_files": [], "remote_token": "", "discord_url": "", "kz_notice": "", "auto_update": True, "reduce_motion": False}
     st.update({k: v for k, v in (data.get("settings") or {}).items() if k in st})
     if not isinstance(st["account_files"], list):
         st["account_files"] = []
@@ -1786,8 +1786,8 @@ CARD = "#ffffff"
 CARD_HOVER = "#f8f9fc"
 LINE = "#e6e8ef"
 TEXT = "#1b1d26"
-SUB = "#6c7183"
-MUTED = "#a6abb8"
+SUB = "#5d6275"      # 文字のコントラストを4.5:1以上に
+MUTED = "#7d8294"
 ACCENT = "#4a6cf7"
 ACCENT_HOVER = "#3d5ee8"
 ACCENT_SOFT = "#eaefff"
@@ -1809,6 +1809,55 @@ def blend(c1, c2, t):
 
 def soft(color, t=0.12):
     return blend(color, "#ffffff", t)
+
+
+# ---------- 動き（短く・出るときはease-out・頻繁な操作には付けない。OSの「動きを減らす」にも従う） ----------
+DUR_QUICK, DUR_BASE = 0.12, 0.22
+REDUCED = {"on": False}
+
+
+def os_reduced_motion():
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        v = ctypes.c_int(1)
+        ctypes.windll.user32.SystemParametersInfoW(0x1042, 0, ctypes.byref(v), 0)  # SPI_GETCLIENTAREAANIMATION
+        return v.value == 0
+    except Exception:
+        return False
+
+
+def ease_out(p):
+    return 1 - (1 - p) ** 3
+
+
+def tween(w, dur, step, key="t", done=None):
+    """ウィジェットwで、0→1へease-outで進む動きを付ける。同じkeyの動きは新しいものに置き換わる"""
+    tk_ = getattr(w, "_tweens", None)
+    if tk_ is None:
+        tk_ = w._tweens = {}
+    tk_[key] = tok = object()
+    if REDUCED["on"] or dur <= 0:
+        step(1.0)
+        if done:
+            done()
+        return
+    t0 = time.time()
+
+    def f():
+        if tk_.get(key) is not tok:
+            return
+        try:
+            p = min(1.0, (time.time() - t0) / dur)
+            step(ease_out(p))
+            if p < 1.0:
+                w.after(16, f)
+            elif done:
+                done()
+        except Exception:
+            pass
+    f()
 
 
 # ---------- 画面 ----------
@@ -2066,6 +2115,7 @@ def main():
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("monst.folder_swap")
         except Exception:
             pass
+    REDUCED["on"] = bool(cfg["settings"].get("reduce_motion")) or os_reduced_motion()
     root = tk.Tk()
     try:
         _ico = app_icon_path("folder_swap")
@@ -2210,6 +2260,7 @@ def main():
             self.page_bg = bg
             self.enabled = True
             self._hover = self._pressed = False
+            self._hv = 0.0
             self.bind("<Configure>", lambda e: self.redraw())
             self.bind("<Enter>", lambda e: self._set(hover=True))
             self.bind("<Leave>", lambda e: self._set(hover=False, pressed=False))
@@ -2217,10 +2268,16 @@ def main():
             self.bind("<ButtonRelease-1>", self._click)
 
         def _set(self, hover=None, pressed=None):
-            if hover is not None:
+            if hover is not None and hover != self._hover:
                 self._hover = hover
-            if pressed is not None:
+                a, b = self._hv, (1.0 if hover else 0.0)
+                tween(self, DUR_QUICK, lambda p: self._anim(a + (b - a) * p), key="hv")
+            if pressed is not None and pressed != self._pressed:
                 self._pressed = pressed
+                self.redraw()
+
+        def _anim(self, v):
+            self._hv = v
             self.redraw()
 
         def redraw(self):
@@ -2229,14 +2286,15 @@ def main():
             if w < 4:
                 return
             if self.enabled:
-                fill = self.hover_color if self._hover else self.color
+                fill = blend(self.hover_color, self.color, self._hv)
                 if self._pressed:
                     fill = blend(fill, "#000000", 0.88)
                 fg = self.fg
             else:
                 fill, fg = GRAY_BTN, MUTED
-            r = self.radius if self.radius is not None else h // 2
-            rrect(self, 0, 0, w, h, r, fill, self.page_bg)
+            r = self.radius if self.radius is not None else min(h // 2, S(10))
+            pi = S(2) if (self._pressed and self.enabled) else 0   # 押している間、少し縮む
+            rrect(self, pi, pi, w - pi, h - pi, r, fill, self.page_bg)
             self.create_text(w / 2, h / 2, text=self.text, fill=fg, font=self.font)
 
         def _click(self, e):
@@ -2252,6 +2310,50 @@ def main():
                 self.enabled = enabled
                 self.config(cursor="hand2" if enabled else "arrow")
             self.redraw()
+
+    # ===== 部品：スライドして切り替わるスイッチ（2台 / 3台など） =====
+    class SegSwitch(tk.Canvas):
+        def __init__(self, master, options, value, command, seg_w=46, height=26, bg=BG):
+            super().__init__(master, height=S(height), width=S(seg_w) * len(options), bg=bg,
+                             highlightthickness=0, bd=0, cursor="hand2")
+            self.options, self.command, self.page_bg = options, command, bg
+            self.seg_w = S(seg_w)
+            self.value = value
+            self._x = float(self._idx(value))
+            self.bind("<Configure>", lambda e: self.redraw())
+            self.bind("<ButtonRelease-1>", self._click)
+
+        def _idx(self, v):
+            return next((i for i, (_, val) in enumerate(self.options) if val == v), 0)
+
+        def set(self, value):
+            if value == self.value and abs(self._x - self._idx(value)) < 0.01:
+                return
+            self.value = value
+            a, b = self._x, float(self._idx(value))
+            tween(self, DUR_BASE, lambda p: self._move(a + (b - a) * p), key="x")
+
+        def _move(self, x):
+            self._x = x
+            self.redraw()
+
+        def redraw(self):
+            self.delete("all")
+            w, h = self.winfo_width(), self.winfo_height()
+            if w < 8:
+                return
+            rrect(self, 0, 0, w, h, S(10), GRAY_BTN, self.page_bg)
+            p = S(2)
+            x = self._x * self.seg_w
+            rrect(self, x + p, p, x + self.seg_w - p, h - p, S(8), ACCENT, GRAY_BTN)
+            for i, (label, val) in enumerate(self.options):
+                near = max(0.0, 1.0 - abs(self._x - i))
+                self.create_text(self.seg_w * i + self.seg_w / 2, h / 2, text=label, font=F(8, True),
+                                 fill=blend("#ffffff", TEXT, near))
+
+        def _click(self, e):
+            i = max(0, min(len(self.options) - 1, int(e.x // self.seg_w)))
+            self.command(self.options[i][1])
 
     # ===== 部品：確認・入力ダイアログ =====
     # ===== 部品：ダイアログ =====
@@ -2327,14 +2429,14 @@ def main():
     def section(text, pady=None):
         f = tk.Frame(root, bg=BG)
         f.pack(fill="x", padx=S(22), pady=pady or (S(20), S(8)))
-        tk.Label(f, text=text, bg=BG, fg=SUB, font=F(9, True)).pack(side="left")
+        tk.Label(f, text=text, bg=BG, fg=TEXT, font=F(10, True)).pack(side="left")
         return f
 
 
     # ===== ヘッダー =====
     header = tk.Frame(root, bg=BG)
     header.pack(fill="x", padx=S(18), pady=(S(16), 0))
-    tk.Label(header, text="データ入れ替え", bg=BG, fg=TEXT, font=F(15, True)).pack(anchor="w")
+    tk.Label(header, text="データ入れ替え", bg=BG, fg=TEXT, font=F(17, True)).pack(anchor="w")
     sub_lbl = tk.Label(header, text="", bg=BG, fg=SUB, font=F(8))
     sub_lbl.pack(anchor="w", pady=(S(1), 0))
     upd_st = {"info": None, "busy": False}
@@ -2432,15 +2534,15 @@ def main():
             upd_check_bg()
     btn_row = tk.Frame(root, bg=BG)
     btn_row.pack(fill="x", padx=S(18), pady=(S(10), 0))
-    RoundButton(btn_row, "⚙ 設定", lambda: open_settings(), height=28, width=62, color=GRAY_BTN,
+    RoundButton(btn_row, "設定", lambda: open_settings(), height=28, width=62, color=GRAY_BTN,
                 hover=GRAY_BTN_HOVER, fg=TEXT, font=F(8, True)).pack(side="right")
     start_btn = RoundButton(btn_row, "▶ 3台起動", lambda: start_all(), height=28, width=84, font=F(8, True))
     start_btn.pack(side="right", padx=(0, S(4)))
-    RoundButton(btn_row, "🔄 更新", lambda: open_refresh(), height=28, width=62, color=GRAY_BTN,
+    RoundButton(btn_row, "更新", lambda: open_refresh(), height=28, width=62, color=GRAY_BTN,
                 hover=GRAY_BTN_HOVER, fg=TEXT, font=F(8, True)).pack(side="right", padx=(0, S(4)))
-    RoundButton(btn_row, "🔍 探す", lambda: open_finder(), height=28, width=62, color=soft(ACCENT, 0.1),
+    RoundButton(btn_row, "探す", lambda: open_finder(), height=28, width=62, color=soft(ACCENT, 0.1),
                 hover=soft(ACCENT, 0.2), fg=ACCENT, font=F(8, True)).pack(side="right", padx=(0, S(4)))
-    RoundButton(btn_row, "📱 スマホ", lambda: open_remote_info(), height=28, width=78, color=soft(ACCENT, 0.1),
+    RoundButton(btn_row, "スマホ", lambda: open_remote_info(), height=28, width=78, color=soft(ACCENT, 0.1),
                 hover=soft(ACCENT, 0.2), fg=ACCENT, font=F(8, True)).pack(side="right", padx=(0, S(4)))
 
     # ===== ① 上書きするLDPlayer =====
@@ -2524,10 +2626,10 @@ def main():
             m = S(2)
             if sel:
                 fill = soft(color, 0.07)
-                rrect(self, m, m, w - m, h - m, S(18), fill, BG, border=color, bw=S(2))
+                rrect(self, m, m, w - m, h - m, S(14), fill, BG, border=color, bw=S(2))
             else:
                 fill = CARD_HOVER if self._hover else CARD
-                rrect(self, m, m, w - m, h - m, S(18), fill, BG, border=LINE, bw=1)
+                rrect(self, m, m, w - m, h - m, S(14), fill, BG, border=LINE, bw=1)
             x0 = m + S(16)
             cy = m + S(28)
             circle(self, x0 + S(14), cy, S(14), color, fill)
@@ -2606,11 +2708,7 @@ def main():
     def refresh_per_set_text():
         sub_lbl.config(text=f"LDPlayer {SLOT_COUNT}台のデータをまとめて入れ替え")
         start_btn.config_button(text=f"▶ {SLOT_COUNT}台起動")
-        for n, b in per_btns.items():
-            on = n == SLOT_COUNT
-            b.color = b.hover_color = ACCENT if on else GRAY_BTN
-            b.fg = "#ffffff" if on else TEXT
-            b.redraw()
+        per_seg.set(SLOT_COUNT)
 
     def set_per_set(n):
         global SLOT_COUNT
@@ -2618,6 +2716,7 @@ def main():
             return
         if state["busy"]:
             set_status("実行中の処理が終わってから切り替えてください", "error")
+            per_seg.set(SLOT_COUNT)
             return
         allsl = list(cfg["slots"]) + list(cfg.get("slots_spare") or [])
         cfg["slots"], cfg["slots_spare"] = allsl[:n], allsl[n:]
@@ -2632,12 +2731,8 @@ def main():
         draw_all()
         set_status(f"1セット {n}台モードにしました（セットは上から{n}つずつ）", "ok")
 
-    per_btns = {}
-    for _n in (3, 2):
-        _b = RoundButton(slot_head, f"{_n}台", lambda n=_n: set_per_set(n), height=26, width=44,
-                         color=GRAY_BTN, hover=GRAY_BTN_HOVER, fg=TEXT, font=F(8, True))
-        _b.pack(side="right", padx=(0, S(4)))
-        per_btns[_n] = _b
+    per_seg = SegSwitch(slot_head, [("2台", 2), ("3台", 3)], SLOT_COUNT, lambda n: set_per_set(n))
+    per_seg.pack(side="right", padx=(0, S(8)))
     UI_HOOKS["per_set"] = set_per_set
 
     def select_slot(i):
@@ -2694,8 +2789,7 @@ def main():
 
     # ===== ② バックアップ一覧 =====
     head = section("バックアップ")
-    backup_hint = tk.Label(head, bg=BG, fg=MUTED, font=F(8))
-    backup_hint.pack(side="left", padx=(S(8), 0))
+    backup_hint = tk.Label(root, bg=BG, fg=SUB, font=F(8), anchor="w")   # 並べ替え中だけ、見出しの下に出す
 
     sort_ui = {"on": False, "btn": None}  # バックアップの並べ替えモード（「編集」ボタンで切り替え）
 
@@ -2928,6 +3022,7 @@ def main():
                              cursor="hand2")
             self.idx = idx
             self._hover = False
+            self._hv = 0.0
             self._press = None
             rows_reg.append(self)
             self.bind("<Configure>", lambda e: self.redraw())
@@ -2958,7 +3053,14 @@ def main():
             self._click(e)
 
         def _set_hover(self, v):
+            if v == self._hover:
+                return
             self._hover = v
+            a, b = self._hv, (1.0 if v else 0.0)
+            tween(self, DUR_QUICK, lambda p: self._anim(a + (b - a) * p), key="hv")
+
+        def _anim(self, x):
+            self._hv = x
             self.redraw()
 
         def redraw(self):
@@ -2971,12 +3073,12 @@ def main():
             k = idx % SLOT_COUNT
             color = SLOT_COLORS[k]
             using = any(s["applied"] == b["path"] for s in cfg["slots"])
-            fill = CARD_HOVER if self._hover else CARD
+            fill = blend(CARD_HOVER, CARD, self._hv)
             p = S(3)
             if using:
-                rrect(self, 0, p, w, h - p, S(16), fill, BG, border=color, bw=S(2))
+                rrect(self, 0, p, w, h - p, S(12), fill, BG, border=color, bw=S(2))
             else:
-                rrect(self, 0, p, w, h - p, S(16), fill, BG, border=LINE, bw=1)
+                rrect(self, 0, p, w, h - p, S(12), fill, BG, border=LINE, bw=1)
             cy = h / 2
             # 番号の丸（入る先の色）
             circle(self, S(30), cy, S(14), soft(color, 0.14), fill)
@@ -3256,9 +3358,10 @@ def main():
             w.destroy()
         sel = cfg["slots"][cfg["selected"]]
         if sort_ui["on"]:
-            backup_hint.config(text="番号をつかんで移動")
+            backup_hint.config(text="番号の丸をつかんで好きな位置へ / ⤒ 一番上へ　⤓ 一番下へ")
+            backup_hint.pack(fill="x", padx=S(24), after=head)
         else:
-            backup_hint.config(text=f"タップで{cfg['selected'] + 1}台目に上書き")
+            backup_hint.pack_forget()
         if sort_ui["btn"] is not None:
             sort_ui["btn"].config_button(text="完了" if sort_ui["on"] else "編集")
         bl = cfg["backups"]
@@ -3516,8 +3619,10 @@ def main():
         col = {"ok": OK, "error": ERR}.get(kind, ACCENT if state["busy"] else MUTED)
         status_dot.config(fg=col)
         stamp = time.strftime("%H:%M")
-        status.config(text=f"{text}　{stamp}" if kind != "info" else text,
-                      fg=TEXT if kind == "ok" else (ERR if kind == "error" else SUB))
+        fg_to = TEXT if kind == "ok" else (ERR if kind == "error" else SUB)
+        status.config(text=f"{text}　{stamp}" if kind != "info" else text, fg=fg_to)
+        if kind in ("ok", "error"):  # 結果の表示だけ、ふわっと出す
+            tween(status, DUR_BASE, lambda p: status.config(fg=blend(fg_to, CARD, p)), key="fade")
         if mini.get("win"):
             first = text.splitlines()[0] if text else ""
             mini["status"].config(text="● " + shorten(first, F(8), S(250)),
@@ -4385,7 +4490,11 @@ def main():
                        highlightthickness=0, bd=0, wraplength=S(340), justify="left").pack(anchor="w", pady=(S(14), 0))
         tk.Label(colR, text="カードの「現在：〇〇」のバックアップに、違うファイルだけ書き戻します。"
                             "ゲームの中で手でアカウントを切り替えたときは、先に「保存」してください。",
-                 bg=CARD, fg=MUTED, font=F(8), wraplength=S(340), justify="left").pack(anchor="w")
+                 bg=CARD, fg=SUB, font=F(8), wraplength=S(340), justify="left").pack(anchor="w")
+        rm_var = tk.BooleanVar(value=bool(st.get("reduce_motion")))
+        tk.Checkbutton(colR, text="動きを減らす（アニメーションを止める）", variable=rm_var,
+                       bg=CARD, fg=TEXT, activebackground=CARD, selectcolor=CARD, font=F(10),
+                       highlightthickness=0, bd=0).pack(anchor="w", pady=(S(14), 0))
         acc_n = len(st.get("account_files") or [])
         tk.Label(colR, text=(f"アカウント情報として記録したファイル：{acc_n}件（「🔍 探す」で記録）" if acc_n
                              else "アカウント情報のファイル：未記録（「🔍 探す」で記録できます）"),
@@ -4467,7 +4576,8 @@ def main():
                    "backup_dir": dir_var.get().strip(),
                    "ldconsole": ldc_var.get().strip().strip('"'),
                    "shot": bool(shot_var.get()), "shot_wait": wait_var.get().strip() or "20",
-                   "writeback": bool(wb_var.get()), "discord_url": dc_var.get().strip()}
+                   "writeback": bool(wb_var.get()), "discord_url": dc_var.get().strip(),
+                   "reduce_motion": bool(rm_var.get())}
             if not re.fullmatch(r"\d{1,3}", new["shot_wait"]):
                 err_lb.config(text="画面を撮るまでの秒数は、数字で入れてください", fg=ERR)
                 return None
@@ -4488,6 +4598,7 @@ def main():
             return
         if res:
             st.update(res)
+            REDUCED["on"] = bool(st.get("reduce_motion")) or os_reduced_motion()
             save_config(cfg)
             state["devices"] = set()
             draw_all()
