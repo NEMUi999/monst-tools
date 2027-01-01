@@ -71,7 +71,7 @@ GW_URL = "https://xn--eckwa2aa3a9c8j8bve9d.gamewith.jp/article/show/36025"  # Ga
 
 WEB_PORT = 8767                                          # スマホ操作/画面用のポート(固定)
 DEFAULT_ADB = r"C:\LDPlayer\LDPlayer9\adb.exe"
-APP_VERSION = "7.4"
+APP_VERSION = "7.5"
 
 REF_W, REF_H = 432, 768  # 画像認識・座標の基準解像度(スクショと同じ)
 
@@ -110,9 +110,13 @@ TEMPLATE_SPECS = {
     "disc_refresh":     ((100, 430, 340, 540), 0.70),   # そのダイアログの「再検索」
     "ok_news":          ((60, 560, 380, 740),  0.75),   # アカウント入れ替え後に出る「お知らせ」のOK
     "diff_btn":         ((330, 325, 405, 400), 0.80),   # 書庫: クエストを選んだ後に出る、一番上の難易度の「詳細」ボタン
+    "waku_keep":        ((140, 665, 300, 735), 0.80),   # わくわくの実の抽選画面: 青い「そのままにする」
+    "waku_power":       ((140, 665, 300, 735), 0.80),   # そのあとの選択画面: 緑の「この力にする」
 }
 
 EMBEDDED_TEMPLATES = {
+    "waku_keep": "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",
+    "waku_power": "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",
     "diff_btn": "iVBORw0KGgoAAAANSUhEUgAAACoAAAAoCAIAAAAHaf8HAAAO9klEQVRYCY3BCWBU1bkA4P8/9965y0xmSyYrKMgSQEAUkcW6ooVU5alkXBGhiFKLgtbnvvsstbYiagWpSrWIfYrLU5SHWBUsyFYISIAkZE8meyYzk9nuPef8DVb6bO1Tvw+LDsTAzmSPHoSsI0gCSfhhVJfqAILtIPwwjCmKwkLF+pCRic1vT3Jil51xKpbs6XD2bmXJuN3XZ6fTkguCH0R1GxlHKI6DBN+LMaZoqsttgelWx01WBg2LffzWNMzgoBf+ZDqp4cNOrPp8e09Hl2PbUhJ8GyJTmKKqLrdlWBYqTDFNTlKm0sJ2ssmkyNqCC5IS/h1FVXXTGD3t9I727jS6aPxUNmxc3/uv4vhVfxx56mjdsPa/9U57Q3OqPymEgH9AYIy5c4PuvKBL11FVGGNwDJGm2bajIwCgJCIupOD9vbFkV7eTzQLBPzDGNMPl9fsnzylnLqN2594uG/iYSTikFMM79lg+P5CofOe9xuraZLxfCAFfYZrqyQ3mhHJdpuFkbTudysaTdjotbIdzrpiG4ByE1DRNNXUjx2OYpua2pBSp3r54R5edTMNXGEPdNAO5gWkL52ouMxWPHdld0ZbmytSZOHvnbk0iaMqRjz5prjySTqaEEIRoej0FI4YypgjOoy1tyd6o4ALhaxJBs0zJuXAcJmEAAQCC4XYHTyzRLTcqGG1u62trB0mMMd008ooKpi2Yw1SVZ3lrY0Pl3sMw5cdY/PM7fL4cIor39PZHY45tc6Dc4uJ0fzInFMzEE8meqOQC/plE0CxTci4ch0n4JmSou63AoBLD68kmU521DSKbVVXN4/eWlA5nALHuXgdYVIJ27iz0zbkJuINEQgjOBarMX1Ica+9w0hn4ChJ8m0TQLFNyLhyHSfg2QgiUFFlBfyqWyPbFs/39mqYhOwYZc5gifEFzxuVoll8PggMRSQKk4JATu+obGcF3kwiaZUrOheMwCf8WIRAcEywqTMcTTioFeAwBgG5CINcoC6Mxey45DhABQ19JUX9Xt8jY8H0kgmaZknPhOEzC92DMV5ifisWcZBoGIKJpYjBklIXRmD2XHAeAvEWF6WS/3Z9GIjiGABAQAQgIjkEERBhAJElqlik5F5wzQAAEIiACIiCCbyGFBQYVxyJt5AhARNPEYMgoC6Mxey5xrns9xaec3NfWFe/sAilJSABCZMAQBkgawFQFFRWISHDuOKrukkIQgsI0VBgJSdwhzkkIIgICIIK/Q0Bkiq7l5Ob2tkaQAA0DgyGjLIxG+fUAVDB2jLuosK+717EdEoIcTlKiqqCmARE5DhAxXbcdW3PpwLmTTCIQSYm6DorKdE1FVaTTIp2W2QxxTlyQ4CAJGENVQVUFhp5gIB5p4/1JdOkYyDPKwmiE51kBf9Hk09vbm3uOHgFVM3x+V07Q8Pq4Y/ceqgCVvCeOcueXRGsPZ7qaAMAVLPIWDFJVXdH1ZKy37+h+IMl0rzuUb3iCiqrJrE22A5JIcFRU0DQCScLxF+bLRLJz3wEhgQK5VlkYzatvKJ4wzhw65PDH7wuegr+TDAbgAIkMpSBUNBLC7zZJ8lgmA6QwTQlMPLt396ckxOSTRu2sPwIDCJnLBZIAgHm9geIR8ZZGJ9VDXJKQyKBkzMRUfUsqGidfwCoLo2fB4sGTJ9lus/6TjSML87bc/WBnLNrY3dvY01nf0/3R/v1rFv5sR33Ny1u2VjTVz//ROb+ff8NnVVWv7dj28pZPJSCAXPLjmU9fNaclFvvVxvdf2vLptJOGawocae9s7O4CJCAs8vgnjxwecLvXbN1aOHq8kha9tY2Q4zdmlmP+fz4UHDOyevsm6YjS4qJP7ryfc6c3mdxeV7f54P6PK/cvnl62rPwKAli76y+KUK6ZOrWqo/0nT/2mrrPDY7m8urXjvodN3bV2x46731wb8nqbn3wWAH618YM/7dx26SkTL5k46bQTTkCArdVHzln2eOHYCW7VE9m3H9w+Y2Y5Dv31s+j31H3x6dVTJoenTIv0xWtaGrbX1VQ0NTmCXz3pzNLi/BvPm5Hl/OzHH9581/276utvefX38WSGAC4+7ZRV192wo77+3jf++MFtd7cl4k9seHfDkjsAYG9Li6Xro0IhOG5r9ZFzlj0eKj05FCxq2rNXaJYxsxxHrnrZFqJxz9abp1/w3LVz4Ru21NQE3e5xxcVwnJCyqqOjpaerpqvz7jdfZ8Balj+nKcpHBw/MmnAaAHxaVXVeaSkA/PZ/N1562kSPaa7ZvvW26TN0VX13/77Lnn4qMGREcfGJ7QcPpzgaM8vx5NVrYslUy4EdN5xz7i8vL084fMvhLz+s+PKzqoOJbOZX4fJF58xI27bbMFyKAgC/27rlzR3btlRVwgDC1QsWXTJ2nM+ydEX5771773h9TetvfwcAT3+8aekFMwDg1tfXPFF+ram5lm/edPu6tcETR+cXFERrG/vSjjWzHMc8//toItle/Ve37iotLNyw5E5JUkqRsp39LY13vrHOY1jR/sRj4Tnzp0wBgLIVT2yqOEjwtZDfc+kppz4z56cPvP3WmSNGXLNqReqFVwDgnnfWL7usHABmLn/incW3mZpr+eZNt69b6z+htCC/INHW0dOXtGaUY+lzq/szTl+0Mxk5Oqq4+N1bflETiXzRWPdx5cFdddU+03p14U0MWJ4vOGXIEAC46803D0aajna0Vbd1nD1q1FnDS28877ydtXVPb97w0vyb3t7713svugQAko7j1jQAuGr1s2vmLzI1bfnmTbevW+sfXJofKkh29nT1xdxlYRy3Zm1/KmubVuvnG35+wfR7Lp59tL0dAIgo4zjXrn62ZtlTQbcbjoun0/tbWp7ZvGn97p2Lzp++8rp58BVBJAcQ6aoKAJKIIQJAlnNdVQHgkQ3/8/Bb6/NHjC8sGZTs7Y1G+83pF+HoFc/HU3Y80ZOI1P/8wvOfu2Z+eyz21q5dH1RWRKJ9HtP1myuu+7KlYWhByQWlpQAQXHxTNJWEAYThKVNennfDJ1VVs8aPT2SzO+rqjkRabpl+IQA89N76R2aVA8DUZY98ese9hqYtfOWFFz/7S2DoySGvL9ne1RNPmWVhHLNiZdKh5uqd0uHv33pH0OfbVFGxp7H26smTL504+Rdr1354aF/WEbdMn/7ArNlcypybf5rJCvhKwLJeu/nWqkhk6YUXAsC8F1dtrzta/cvfAED5yuXrf3YbAISWLmp68hlTcy18ZfWLn30eHHJyvt8fb+voiaetsjCOWbEyy7T6Lz+XDm9dsbI4Jwe+4emPP1h6wUVwnC3Eut27W3taD7V0bj1a19IboZdeg+MWr/vD6YOHzTvrLAAoX7l8/c9uA4DQ0kVNTz5jaq6Fr6x+8bPP804amx8IdNXUxx2yysI4/NdPs0CwubIiHevY9eB/TRoyZEv1oUWvrvny0SdUxq5Z/fy6G2+G47iU2+rqKpvrdtbWbq+rQxBHHv/tza++vOr6BZJo8bo/LLv8Kp9pAsBj77/7wCWXHmxtPe/Jx5qefMbUXBeveOqDir1Fo0/3W1bkwGFb1Y2yMJbc95h/+EkNDbXJpqqXFyyYf+Z5+5oafvHG6+/fcrsgCj+/4r6LLq3ubO9MJu+d+ZPORGLwHYttWwISEIwpKXlvye0TH7mv77kX07Z90x9fevba+T7DgOMynG+srLxk3DiVsYmP3re3vmHEj8qUeLxh7wHM8RtlYfTduLT49FM74709B/fcc/Flv5w9m4gcKV2K0tTbO/TOJUhMSDlzwtiNS+6qao+MffBuyMnLnzClbeuH548cNbyg8IUtm+ml19K2ffXzz9f0dL5xy9KT8/PhK1/U12/Yvfuhyy93qerER+/bW9806tyfpOobO2rqmC9olIXRuu6mwWdMzBpGw7ZNc848e8mPZ7627fM99bW/vvLa5mj0ypXLFdMSqfTU4aXb733gUKT1lIfuUUMnFEw4o/nP70jHUZgiiNNLr6Vte+Kj9x+ORLbc/eDZI0deueq5jRUHEnbKZ7m33HW/oWmznlle3RYZedbMnooDyZ4o+oJGWRjNqxbkjRjmHT+m8sP1yACISAIAAkoYQBgcPbG3ah+QgOOM3GJ/yXCeSsXaqnkmTYIDEHwNAQiOQUBkui4zGQCCYxAVZcQZ57Zt2+1kHQrkWmVhNK6Yp+r6oLOnRWqOxDsbAV3eE4Zm+qLAuQPgQhYYNjbR3ZRsqwPJAAmQ/Lknyayj6rri8Tgg+poqQcAxKEFVwBEADBD9JaVGKL/70G7uJAFAUd2DT52UbmyN1TYAUymYZ5WF0Si/HgD8J50QGDYs1tOdTWZAEvydkNKxSQimqlJhoKhAEhwu4gknldQMF6gaGoZi6MBUYIwpClMUns0CEUgBXICUqKqoaUxleYOL7WisteIAZWx0uTAYMsrCaMyeS5wzXRs0YRworO1QtXQ4HIMAREICESoMFQWQAQBxLh1bCKGZhpSSAFRFBUVBZEQEAIhAkkgKEIKIgDFkjBgUDBsaa46keqIgJZomBkNGWRiN2XPJcQCAGXpOXqAv0oEE/4cIBiDCAEQgggFEEkizTMm54JwRAiL8EwICIIIBCASoGi4jx5vs6gJJgIimicGQURZGs3wecAeICMEdDABgoqsb4XtIBM0yJefCcZiE76Zahi8/FG1tAykBEBBANyCQZ5SF0XvNQhQciLgQUggrGCAG/V29KAn+fxJBs0zJuXAcJuE7KC7VW1Lc19isqJqiMEVVgMBRNekNGDNmY/6CWwO5PuGI/kQiFYs7nOs5HtUyE5F2gq8hwb+QCJplSs6F4zAJ/wrBZZrZdMbM8Zg+T197l8aYleMpHD4EAeNdPZypMVBc58/C//joz6qpE8HRrV+0Hq5OJ1NcCsObY3lzMsmUryCU6OxOxeLEBXyDRNAsU3IuHIdJ+CaXx+3Nz/PkBRO9UTven+juYYi6rucVFZ5+3RW6bvb3RXtaIocOHoVpM/CKv+6zTA8xeeit9xqravsT/YJzQkCGgZJiX34IGOOCx1si/T1RKSVIAgCJoFmm5Fw4DpMAiMDQ8FiBoiLdlwOSkrF4b0Mzd2wkYIzplunPDUxdOFc3zHQiVbNjV1Nfhp1x/t8AF8/EAXrXGCIAAAAASUVORK5CYII=",
     "ok_news": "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",
 }
@@ -161,6 +165,7 @@ SCREEN_NAMES = {
     "wait": "ストライカー受付中", "list": "募集リスト", "list_empty": "募集が見つかりません",
     "disconnected": "募集リストとの接続切れ", "quest": "クエスト中", "hint_ok": "クリア(ヒント)", "special": "スペシャル報酬",
     "reward_ok": "報酬一覧", "unknown": "不明/演出",
+    "waku_keep": "わくわくの実(抽選結果)", "waku_power": "わくわくの実(選択)",
 }
 
 
@@ -168,6 +173,8 @@ SCREEN_NAMES = {
 QO_MODES = [
     ("quest", "クエスト中だけ自動",
      "クエストに入るまでは手で操作します。入ったのを確認したら、ランダム操作・OK・報酬の受け取りを自動で行い、ホームに戻ったら待機に戻ります。停止するまで繰り返します。", False),
+    ("temple", "英雄の神殿周回",
+     "クエストに入るまでは手で操作します。入ったのを確認したら、ランダム操作・OK・報酬の受け取りに加えて、わくわくの実の画面で「そのままにする」→「この力にする」を押し、その後のOKも押してホームに戻ります。停止するまで繰り返します。", False),
     ("reward", "クリア後のOKだけ自動(仮)",
      "ヒントのOK・スペシャル報酬・報酬一覧のOKだけを押します。動作確認用の仮の機能です。", True),
     ("join", "ホームでマルチ参加だけ(仮)",
@@ -418,6 +425,9 @@ class Matcher:
             return "reward_ok"
         if s_small >= self.t["ok_small"][2]:
             return "hint_ok"
+        for tname in ("waku_keep", "waku_power"):      # わくわくの実の画面(青/緑の大きなボタン)
+            if self.has(gray, tname)[0]:
+                return tname
         if self.has(gray, "battle_label")[0]:
             return "quest"
         if self.has(gray, "notfound_title")[0]:
@@ -649,10 +659,11 @@ class Worker(threading.Thread):
                 self.set_status("マルチ参加だけ自動: ホームを待っています")
                 self.pause = 0.5
             return
-        # quest: クエスト中のランダム操作 → OK → 報酬 → ホームに戻る。ホームに戻ったら、次のクエストに入るまで待つ
+        # quest / temple: クエスト中のランダム操作 → OK → 報酬 → (神殿はわくわくの実) → ホームに戻る。ホームに戻ったら、次のクエストに入るまで待つ
+        temple = (mode == "temple")
         if not self.qo_active:
             self.since = time.time()          # 待っている間は「止まっている」扱いにしない
-            if scr in ("quest", "hint_ok", "special", "reward_ok"):
+            if scr in ("quest", "hint_ok", "special", "reward_ok") or (temple and scr in ("waku_keep", "waku_power")):
                 self.qo_active = True
                 self.log("クエストに入ったのを確認 → 自動操作を開始")
             else:
@@ -666,7 +677,7 @@ class Worker(threading.Thread):
             self.set_status("%d回完了 → 次のクエスト待ち" % self.qo_count)
             self.sleep(1.0)
             return
-        if scr in ("quest", "hint_ok", "special", "reward_ok", "unknown"):
+        if scr in ("quest", "hint_ok", "special", "reward_ok", "unknown") or (temple and scr in ("waku_keep", "waku_power")):
             getattr(self, "on_" + scr)(img, gray)
             self.set_status("自動中: " + SCREEN_NAMES[scr])
         else:
@@ -860,6 +871,21 @@ class Worker(threading.Thread):
         self.set_status("報酬一覧 → OK")
         self.tap_tpl("ok_wide", pos)
         self.wait_change("reward_ok", 1.5)
+
+    def on_waku_keep(self, img, gray):
+        """わくわくの実の抽選結果: 青い「そのままにする」を押す"""
+        _s, pos = self.m.best(gray, "waku_keep")
+        self.set_status("わくわくの実 → そのままにする")
+        self.tap_tpl("waku_keep", pos, frac=0.3)
+        self.wait_change("waku_keep", 2.0)
+
+    def on_waku_power(self, img, gray):
+        """そのあとの確認: 緑の「この力にする」を押す(そのあとはオレンジのOKが続く)"""
+        _s, pos = self.m.best(gray, "waku_power")
+        self.set_status("わくわくの実 → この力にする")
+        self.log("わくわくの実を決定")
+        self.tap_tpl("waku_power", pos, frac=0.3)
+        self.wait_change("waku_power", 2.0)
 
     def kizuna_handoff(self):
         """OKを押す前に下までスクロールし、入れ替えツールへ「スクロール済み」の合図を出して、完了を待つ"""
@@ -3722,6 +3748,10 @@ class MainGui:
 
     def set_tab(self, t):
         self.tab = t
+        try:
+            self.close_pop()                              # タブを切り替えたら、開いていた候補は閉じる
+        except Exception:
+            pass
         for k, b in self.tabbtn.items():
             on = (k == t)
             b.update_btn(color="#111111" if on else "#ffffff", hover="#333333" if on else "#f0f0f0",
